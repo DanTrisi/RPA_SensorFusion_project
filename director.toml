@@ -54,3 +54,13 @@ tty = true # optional, default=false: enable TTY/attach interaction
 # scale = 2
 # relaunch = false
 # tty = false
+
+[rerun_sink]
+command = "mads python -n rerun_sink -m rerun_sink"
+after = "broker"
+tty = true
+
+[replay_bag]
+command = "mads play -i ./bags/test_3.bag"
+after = "rerun_sink"
+enabled = false   # start it by hand (Start button) once the Rerun viewer is open
