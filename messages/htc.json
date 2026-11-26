@@ -113,8 +113,6 @@
       ]
     }
   },
-  "agent_id": "",
-  "hostname": "raspberrypi",
   "n_lighthouses": 4,
   "timecode": 30641.95,
   "timestamp": {

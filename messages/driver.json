@@ -1,25 +1,23 @@
 {
-  "agent_id": "",
-  "currents": {
-    "left": 0,
-    "right": 0
-  },
-  "encoders": {
-    "left": 37317,
-    "right": 34400
-  },
-  "hostname": "raspberrypi",
-  "issue": "no issue",
-  "speeds": {
-    "left": 0,
-    "right": 0
-  },
-  "temperature MCU": 39,
-  "temperature motor 1": 35,
-  "temperature motor 2": 35,
-  "timecode": 30591.6,
-  "timestamp": {
-    "$date": "2026-10-08T08:29:51.619+0200"
-  },
-  "voltage": 46.9
+    "encoders": {
+        "left": 37317, 
+        "right": 34400
+    },
+    "speeds": {
+        "left": 0,
+        "right": 0
+    },
+    "currents": {
+        "left": 0,
+        "right": 0
+    },
+    "voltage": 46.9,
+    "issue": "no issue",
+    "temperature MCU": 39,
+    "temperature motor 1": 35,
+    "temperature motor 2": 35,
+    "timecode": 30591.6,
+    "timestamp": {
+        "$date": "2026-10-08T08:29:51.619+0200"
+    }
 }

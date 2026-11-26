@@ -25,7 +25,6 @@
       1.0
     ]
   ],
-  "agent_id": "",
   "ego_state": {
     "F_x": 0.0,
     "T": 0.0,
@@ -50,7 +49,6 @@
     "x": -1.2811641873700044,
     "y": 0.7824851133250936
   },
-  "hostname": "raspberrypi",
   "slipping_detection": false,
   "timecode": 30590.1,
   "timestamp": {
