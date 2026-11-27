@@ -9,6 +9,8 @@ Left, one 3D view seen from above (z up):
   /world/vive/...     orange         same for the Vive tracker (htc)
   /world/odom/...     cyan           same for the encoder odometry (odom_path)
   /world/*/start      green square   first position received
+  /legend             small 2D view under the 3D one: colour -> trajectory name
+                      (Rerun 3D views have no legend)
 Right, small time-series plots over a moving window of `window` seconds:
   /sensors/vive       x, y [m], yaw [rad]                    (htc)
   /sensors/ego        x, y [m], theta [rad], v [m/s], w [rad/s]   (ego_state)
@@ -187,9 +189,38 @@ def _blueprint(window):
             eye_up=(0.0, 1.0, 0.0),  # y up on screen
         ),
     )
+    # Rerun 3D views have no legend: a small 2D view with coloured markers +
+    # names, docked in the bottom corner under the 3D view, acts as one
+    n = len(LEGEND)
+    legend = rrb.Spatial2DView(
+        name="Legend",
+        origin="/legend",
+        visual_bounds=rrb.VisualBounds2D(x_range=[-0.5, 4.5], y_range=[-0.5, n - 0.5]),
+    )
+    left = rrb.Vertical(world, legend, row_shares=[8, 1])
     return rrb.Blueprint(
-        rrb.Horizontal(world, rrb.Vertical(*plots), column_shares=[1, 3]),
+        rrb.Horizontal(left, rrb.Vertical(*plots), column_shares=[1, 3]),
         collapse_panels=True,
+    )
+
+
+# legend entries of the 3D view: (label, colour)
+LEGEND = [(f"{t['name']}  ({topic})", t["color"]) for topic, t in TRACKS.items()] + [
+    ("start", GREEN)
+]
+
+
+def _log_legend():
+    rr.log(
+        "/legend",
+        rr.Points2D(
+            [[0.0, i] for i in range(len(LEGEND))],  # stacked in one column
+            colors=[c for _, c in LEGEND],
+            radii=0.25,
+            labels=[name for name, _ in LEGEND],
+            show_labels=True,
+        ),
+        static=True,
     )
 
 
@@ -217,6 +248,7 @@ def setup():
         rr.send_blueprint(blueprint, make_active=True, make_default=True)
     # x, y on the ground, z up: the 3D grid lies on the XY plane
     rr.log("/world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+    _log_legend()
     # names and colours of the plotted series, once
     for specs in SERIES.values():
         for path, names, colors, _ in specs:
