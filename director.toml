@@ -55,6 +55,12 @@ tty = true # optional, default=false: enable TTY/attach interaction
 # relaunch = false
 # tty = false
 
+[odometry_to_path_filter]
+# encoder odometry: driver -> odom_path
+command = "mads python -n odometry_to_path_filter -m odometry_to_path_filter"
+after = "broker"
+tty = true
+
 [rerun_sink]
 command = "mads python -n rerun_sink -m rerun_sink"
 after = "broker"

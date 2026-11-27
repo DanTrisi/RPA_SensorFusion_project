@@ -7,16 +7,18 @@ Left, one 3D view seen from above (z up):
   /world/ego/pos      blue circle    current estimated position
   /world/ego/heading  blue arrow     current heading theta
   /world/vive/...     orange         same for the Vive tracker (htc)
+  /world/odom/...     cyan           same for the encoder odometry (odom_path)
   /world/*/start      green square   first position received
 Right, small time-series plots over a moving window of `window` seconds:
   /sensors/vive       x, y [m], yaw [rad]                    (htc)
   /sensors/ego        x, y [m], theta [rad], v [m/s], w [rad/s]   (ego_state)
+  /sensors/odom       x, y [m], theta [rad], v [m/s], w [rad/s]   (odom_path)
   /sensors/ticks      left, right [ticks, cumulative]        (driver.encoders)
   /sensors/wheels     left, right [driver units]             (driver.speeds)
   /sensors/imu        acc_x, acc_y [m/s^2], gyro [rad/s]     (calibrated_imu)
 
 Section [rerun_sink] in mads.ini:
-  sub_topic    = ["ego_state", "htc", "driver", "calibrated_imu"]
+  sub_topic    = ["ego_state", "htc", "driver", "calibrated_imu", "odom_path"]
   rerun_venv   = ".venv"   venv holding rerun-sdk (same version as the viewer),
                            relative to the cwd
   strip_every  = 5         re-log the path line every N messages (lighter viewer)
@@ -43,6 +45,7 @@ rr = None  # rerun module, imported in setup() after fixing sys.path otw it impo
 # RGB colors in the format accepted by Rerun
 BLUE, ORANGE, GREEN = [30, 110, 255], [255, 140, 0], [0, 200, 0]
 GREY, RED, PURPLE = [160, 160, 160], [220, 50, 50], [150, 80, 220]
+CYAN = [0, 190, 200]
 
 
 # utility function that extracts the pose from the messages of the topic "ego_state"
@@ -58,10 +61,18 @@ def _vive_pose(d):
     return pose["position"][0], pose["position"][1], math.atan2(R[1][0], R[0][0])
 
 
+# utility function that extracts the pose from the messages of the topic "odom_path"
+# (published by scripts/odometry_to_path_filter.py)
+def _odom_pose(d):
+    p = d["position"]
+    return p["x"], p["y"], p["theta"]
+
+
 # python dictionary of topics to be drawn in the 3D view
 TRACKS = {
     "ego_state": {"name": "ego", "color": BLUE, "pose": _ego_pose},
     "htc": {"name": "vive", "color": ORANGE, "pose": _vive_pose},
+    "odom_path": {"name": "odom", "color": CYAN, "pose": _odom_pose},
 }
 
 # python dictionary of the plots
@@ -84,6 +95,14 @@ SERIES = {
                 list(_ego_pose(d))
                 + [d["ego_state"]["speed"], d["ego_state"]["angular_speed"]]
             ),
+        ),
+    ],
+    "odom_path": [
+        (
+            "/sensors/odom",
+            ["x", "y", "theta", "v", "w"],
+            [RED, PURPLE, CYAN, GREEN, GREY],
+            lambda d: list(_odom_pose(d)) + [d["speed"], d["angular_speed"]],
         ),
     ],
     "driver": [
@@ -113,6 +132,7 @@ SERIES = {
 PLOT_TITLES = {
     "/sensors/vive": "Vive (htc): x, y [m], yaw [rad]",
     "/sensors/ego": "ego_state: x, y [m], theta [rad], v, w",
+    "/sensors/odom": "odom_path: x, y [m], theta [rad], v, w",
     "/sensors/ticks": "Encoders: ticks",
     "/sensors/wheels": "Wheel speeds",
     "/sensors/imu": "IMU: acc [m/s2], gyro [rad/s]",
