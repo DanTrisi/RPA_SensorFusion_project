@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\DANIELE\Documents\Develop\RPA_De_Cecco_MADS_Project\plugins\async_fusion\build\_deps\plugin-subbuild\CMakeFiles\2e35941d4ad3c9ee25e9fb0aa63d012e\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{07A537DF-CE78-31F9-BC1A-4FE52D9FC05D}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

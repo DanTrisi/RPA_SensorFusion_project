@@ -1,0 +1,4 @@
+# CMake generation dependency list for this directory.
+C:/Program Files/CMake/share/cmake-4.4/Modules/ExternalProject/shared_internal_commands.cmake
+C:/Program Files/CMake/share/cmake-4.4/Modules/FetchContent.cmake
+C:/Users/DANIELE/Documents/Develop/RPA_De_Cecco_MADS_Project/plugins/async_fusion/build/_deps/plugin-src/CMakeLists.txt

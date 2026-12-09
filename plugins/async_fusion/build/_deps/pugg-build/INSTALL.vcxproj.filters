@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\DANIELE\Documents\Develop\RPA_De_Cecco_MADS_Project\plugins\async_fusion\build\CMakeFiles\2c9097e9b6a9c36bd4b89ea00bf7fb4b\INSTALL_force.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{20CCA447-51D2-3B73-A566-26F12E4347E6}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>
