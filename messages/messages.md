@@ -3,7 +3,7 @@
 
 Reference of every field in the messages of the RPA De Cecco robot. One sample per topic is in the project folder `RPA_De_Cecco_MADS_Project\messages\` (`driver.json`, `ego_state.json`, `htc.json`, `calibrated_imu.json`). Observed ranges come from `bags\test_3.bag`, which holds 16569 messages over 68.2 s.
 
-Legend: ✅ checked on the data · 📖 from the MADS source · ❓ my interpretation, not confirmed (ask the professor or the robot code).
+Legend: ✅ checked on the data · 📖 from the MADS source · 📄 from the course slides (`Courses Project - Compl Filtering.pdf`, slides 47–52) · ❓ my interpretation, not confirmed (ask the professor or the robot code).
 
 ## 1. Overview
 
@@ -11,7 +11,7 @@ Legend: ✅ checked on the data · 📖 from the MADS source · ❓ my interpret
 | --- | --- | --- | --- | --- |
 | `driver` | motor driver (Raspberry Pi) | ~124 Hz | 8441 | encoders, wheel speeds, currents, voltage, temperatures |
 | `ego_state` | state estimator on the robot | ~59 Hz | 4049 | estimated pose (x, y, θ), speeds, forces, covariance |
-| `calibrated_imu` | IMU, already calibrated | ~50 Hz | 3397 | 2 accelerations + yaw rate |
+| `calibrated_imu` | IMU (**not** calibrated despite the name) | ~50 Hz | 3397 | 2 accelerations + yaw rate |
 | `htc` | HTC Vive tracker | 10 Hz | 682 | tracker pose (ground truth), lighthouse poses |
 
 All topics are **flat** names, with no `/` levels. `hostname` is always `raspberrypi`.
@@ -54,7 +54,7 @@ Every agent adds these fields to its payload 📖 (`agent.cpp`). They are absent
 | Derived quantity | Formula | Use |
 | --- | --- | --- |
 | ticks per step | `Δticks = enc[k] − enc[k−1]` | wheel rotation between two messages |
-| wheel speed from encoders | `Δticks / Δt · (2πr / ticks_per_rev)` | compare with `speeds` and `ego_state.speed`; `ticks_per_rev` and `r` ❓ come from the robot datasheet |
+| wheel speed from encoders | `Δticks / Δt · (2πr / ticks_per_rev)` | compare with `speeds` and `ego_state.speed`; `ticks_per_rev` = 4096 📄 (slide 48); wheel radius `r` and wheel base `b` ❓ are not given (parameters `wheel_radius`, `wheel_base`) |
 
 ## 4. `ego_state`: robot state estimate
 
@@ -108,8 +108,8 @@ $$
 
 | Field | Presence | Meaning |
 | --- | --- | --- |
-| `Htracker` | every message | tracker pose in the **arena frame**, the same frame as `ego_state`. **Use this one** ✅ |
-| `Htracker_raw` | every message | same pose with the same `R`, but a different translation: the raw Vive frame before the arena offset ✅ |
+| `Htracker` | every message | pose of the **midpoint between the wheels** 📄 (slide 49), in the arena frame (HTC RF at the centre of the room, slide 51), the same frame as `ego_state`. **Use this one** ✅ |
+| `Htracker_raw` | every message | pose of the **actual tracker** 📄 (slide 49): same `R`, translation shifted by a lever arm fixed to the walker (see §5.3) |
 | `n_lighthouses` | every message | number of base stations seen: 3 or 4 |
 | `LH0` … `LH3` | **7 messages only** out of 682 | poses of the 4 lighthouses, roughly at the corners (±2.5 m, ±2.7 m) ✅. Check with `"LH0" in d` before reading them |
 
@@ -120,24 +120,35 @@ $$
 | `pose.H` | 4×4 | m | full homogeneous transform: `R` in the top-left block, `position` in the last column |
 | `pose.R` | 3×3 | – | rotation matrix (rows) |
 | `pose.position` | [x, y, z] | m | position; z ≈ −0.45 m is the tracker height in the Vive frame ❓ |
-| `pose.attitude` | [3] | rad | Euler angles, probably roll, pitch, yaw ❓. **Do not use `attitude[2]` as yaw**: across the bag it differs from the yaw computed from R by up to π ✅ |
+| `pose.attitude` | [3] | rad 📄 | Euler angles, probably roll, pitch, yaw ❓. **Do not use `attitude[2]` as yaw**: across the bag it differs from the yaw computed from R by up to π ✅ |
 
 | Quantity | Formula | Notes |
 | --- | --- | --- |
 | planar position | `position[0]`, `position[1]` | from `Htracker` |
-| yaw | `atan2(R[1][0], R[0][0])` | heading of the tracker x axis projected on the floor ✅ (used in `rerun_sink.py`) |
-| lever arm | – | the tracker is not on the robot's reference point, so a small constant offset relative to `ego_state` is expected ❓ |
+| yaw | `atan2(R[1][0], R[0][0])` | heading of the tracker x axis projected on the floor ✅ (used in `rerun_sink.py`). Near ±π in the sample → **unwrap** it before filtering |
+| lever arm | – | already compensated in `Htracker` (wheel midpoint) 📄, so no correction is needed (§5.3) |
+
+### 5.3 `Htracker` vs `Htracker_raw`
+
+Difference of the two positions, expressed in the tracker frame: `Rᵀ · (p_raw − p)`. On the `messages\htc.json` sample it is **[0.670, 0.317, 0.000] m** ✅ (one message only).
+
+- The tracker sits about 67 cm forward and 32 cm sideways of the wheel midpoint, consistent with the ~70 cm quote in slide 51
+- `p_raw = p + R · [0.670, 0.317, 0]ᵀ` → a rigid lever arm, not a frame offset
+- To confirm: the vector must stay constant over the whole `test_3.bag` ❓
 
 ## 6. `calibrated_imu`: inertial sensor
 
 | Field | Range (test_3) | Unit | Axis on the robot |
 | --- | --- | --- | --- |
-| `acc_x` | −0.99 … 1.12 | m/s² ❓ | **lateral**, positive to the **left** (correlation +0.40 with v·ω, the centripetal term) ✅ |
-| `acc_y` | −1.57 … 0.84 | m/s² ❓ | **longitudinal**, the direction of travel ✅ |
-| `gyro` | −0.93 … 0.66 | rad/s | yaw rate around the vertical axis, counter-clockwise positive; matches `ego_state.angular_speed` ✅ |
+| `acc_x` | −0.99 … 1.12 | m/s² 📄 | **lateral**, positive to the **left** (correlation +0.40 with v·ω, the centripetal term) ✅ |
+| `acc_y` | −1.57 … 0.84 | m/s² 📄 | **longitudinal**, the direction of travel ✅ |
+| `gyro` | −0.93 … 0.66 | rad/s 📄 | yaw rate around the vertical axis, counter-clockwise positive, given in the **walker RF** 📄 (slide 51); matches `ego_state.angular_speed` ✅ |
+
+> [!warning] Not calibrated
+> Despite the topic name, the IMU data are said to be raw, so the filter should estimate or reject a gyro zero-rate bias. On `test_3.bag` the bias at rest is small: mean gyro ≈ 4e-4 rad/s over the first 1.5 s, while the encoders do not move ✅. The 0.255 rad/s in `calibrated_imu.json` is a sample taken while turning, not a bias.
 
 > [!note] Axis convention
-> Lateral x, forward y and up z make a left-handed triad. Together with the missing `acc_z`, this suggests the axes were remapped during calibration ❓. Gravity is already removed or absent: both accelerations are ≈ 0 at rest.
+> Lateral x, forward y and up z make a left-handed triad. Together with the missing `acc_z`, this suggests the axes were remapped by the publisher ❓. Gravity is already removed or absent: both accelerations are ≈ 0 at rest.
 
 ## 7. Cross-reference between topics
 
