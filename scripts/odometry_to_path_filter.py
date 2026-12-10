@@ -1,6 +1,7 @@
 """FILTER: encoder odometry, driver -> odom_path.
 
-Run:  mads python -n odometry_to_path_filter -m odometry_to_path_filter
+Run (MADS v3):  python scripts/mads_run.py -n odometry_to_path_filter -m odometry_to_path_filter
+(with MADS v2.5: mads python -n odometry_to_path_filter -m odometry_to_path_filter)
 
 Subscribes to `driver` (cumulative encoder ticks) and, if init_from_htc is
 true, to `htc`: the initial pose is taken from the FIRST htc message
@@ -24,13 +25,14 @@ MAX_DELTA_TICKS = 10000
 SKIP = "{}"  # returned by process() to publish nothing
 
 
+# MADS PYTHON Setup function (called once at plugin startup)
 def setup():
     p = mads.params
     mads.state["wheel_radius"] = float(p.get("wheel_radius", 0.088))
     mads.state["wheel_distance"] = float(p.get("wheel_distance", 0.9))
     mads.state["encoder_ticks"] = float(p.get("encoder_ticks", 4096))
     mads.state["init_from_htc"] = bool(p.get("init_from_htc", True))
-    # mads.state starts as an empty dict: nested dicts must be created explicitly
+
     mads.state["position"] = {
         "x": float(p.get("initial_pos_x", 0)),
         "y": float(p.get("initial_pos_y", 0)),
@@ -49,7 +51,7 @@ def output(speed=0.0, angular_speed=0.0):
     return json.dumps(
         {
             "position": {"x": p["x"], "y": p["y"], "theta": p["theta"]},
-            "speed": speed,                  # [m/s]
+            "speed": speed,  # [m/s]
             "angular_speed": angular_speed,  # [rad/s]
             "timestamp": mads.data["timestamp"],
             "timecode": mads.data["timecode"],
@@ -57,6 +59,7 @@ def output(speed=0.0, angular_speed=0.0):
     )
 
 
+# Initialize the pose with the HTC
 def init_from_htc(d):
     """Set the initial pose from an htc message (same convention as rerun_sink)."""
     pose = d["Htracker"]["pose"]
@@ -117,11 +120,11 @@ def process():
     T = mads.state["encoder_ticks"]
     p = mads.state["position"]
 
-    k = 2 * math.pi * R / T          # meters per tick
-    dsR = k * dR                     # right wheel displacement [m]
-    dsL = k * dL                     # left wheel displacement [m]
-    ds = (dsR + dsL) / 2             # forward displacement [m]
-    dtheta = (dsR - dsL) / D         # heading increment [rad], > 0 if vR > vL
+    k = 2 * math.pi * R / T  # meters per tick
+    dsR = k * dR  # right wheel displacement [m]
+    dsL = k * dL  # left wheel displacement [m]
+    ds = (dsR + dsL) / 2  # forward displacement [m]
+    dtheta = (dsR - dsL) / D  # heading increment [rad], > 0 if vR > vL
 
     th_mid = p["theta"] + dtheta / 2  # midpoint integration
     p["x"] += ds * math.cos(th_mid)

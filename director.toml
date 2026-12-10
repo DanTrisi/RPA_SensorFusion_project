@@ -55,18 +55,35 @@ tty = true # optional, default=false: enable TTY/attach interaction
 # relaunch = false
 # tty = false
 
+# MADS v3: `mads python` is still the v2.5 build and cannot talk to a v3 broker,
+# so the Python modules run through scripts/mads_run.py (mads_agent.py = v3 core).
+# `python` is the project .venv one: the director activates workdir/.venv first.
+
 [odometry_to_path_filter]
 # encoder odometry: driver -> odom_path
-command = "mads python -n odometry_to_path_filter -m odometry_to_path_filter"
+command = "python scripts/mads_run.py -n odometry_to_path_filter -m odometry_to_path_filter"
+after = "broker"
+tty = true
+
+[fuse_filter]
+# complementary filter (C++ plugin, ../fuse_filter): driver + calibrated_imu + htc -> ego_state_2
+command = "mads filter ../fuse_filter/plugin/build/fuse_filter.plugin -n fuse_filter"
 after = "broker"
 tty = true
 
 [rerun_sink]
-command = "mads python -n rerun_sink -m rerun_sink"
+command = "python scripts/mads_run.py -n rerun_sink -m rerun_sink"
 after = "broker"
 tty = true
 
+[dashboard]
+# MADS v3 live dashboard (layout is saved on exit)
+command = "mads dashboard"
+after = "broker"
+enabled = false
+
 [replay_bag]
-command = "mads play -i ./bags/test_3.bag"
+# --rate 1 = real time; without it the bag is replayed as fast as possible
+command = "mads play -i ./bags/test_3.bag --rate 1"
 after = "rerun_sink"
-enabled = false   # start it by hand (Start button) once the Rerun viewer is open
+enabled = false   # start it by hand (Start button) once the viewers are open
