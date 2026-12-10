@@ -1,6 +1,7 @@
-"""SINK: robot trajectories + sensor time series, live in Rerun.
+"""SINK: robot trajectories + x, y, heading time series, live in Rerun.
 
-Run:  mads python -n rerun_sink -m rerun_sink     (from the project root)
+Run (MADS v3):  python scripts/mads_run.py -n rerun_sink -m rerun_sink   (from the project root)
+(with MADS v2.5: mads python -n rerun_sink -m rerun_sink)
 
 Left, one 3D view seen from above (z up):
   /world/ego/path     blue line      path estimated by the robot (ego_state x, y)
@@ -8,19 +9,19 @@ Left, one 3D view seen from above (z up):
   /world/ego/heading  blue arrow     current heading theta
   /world/vive/...     orange         same for the Vive tracker (htc)
   /world/odom/...     cyan           same for the encoder odometry (odom_path)
+  /world/fused/...    magenta        same for the complementary filter (ego_state_2, fuse_filter plugin)
   /world/*/start      green square   first position received
   /legend             small 2D view under the 3D one: colour -> trajectory name
                       (Rerun 3D views have no legend)
-Right, small time-series plots over a moving window of `window` seconds:
-  /sensors/vive       x, y [m], yaw [rad]                    (htc)
-  /sensors/ego        x, y [m], theta [rad], v [m/s], w [rad/s]   (ego_state)
-  /sensors/odom       x, y [m], theta [rad], v [m/s], w [rad/s]   (odom_path)
-  /sensors/ticks      left, right [ticks, cumulative]        (driver.encoders)
-  /sensors/wheels     left, right [driver units]             (driver.speeds)
-  /sensors/imu        acc_x, acc_y [m/s^2], gyro [rad/s]     (calibrated_imu)
+Right, three time-series plots over a moving window of `window` seconds, with
+one line per trajectory of the 3D view (same colours), to compare them:
+  /plots/x/<name>       x [m]
+  /plots/y/<name>       y [m]
+  /plots/theta/<name>   heading [rad], wrapped to (-pi, pi] for every track
+                        (ego_state.theta and the odometry are not wrapped)
 
 Section [rerun_sink] in mads.ini:
-  sub_topic    = ["ego_state", "htc", "driver", "calibrated_imu", "odom_path"]
+  sub_topic    = ["ego_state", "htc", "odom_path", "ego_state_2"]   (the topics of TRACKS)
   rerun_venv   = ".venv"   venv holding rerun-sdk (same version as the viewer),
                            relative to the cwd
   strip_every  = 5         re-log the path line every N messages (lighter viewer)
@@ -46,8 +47,7 @@ rr = None  # rerun module, imported in setup() after fixing sys.path otw it impo
 
 # RGB colors in the format accepted by Rerun
 BLUE, ORANGE, GREEN = [30, 110, 255], [255, 140, 0], [0, 200, 0]
-GREY, RED, PURPLE = [160, 160, 160], [220, 50, 50], [150, 80, 220]
-CYAN = [0, 190, 200]
+CYAN, MAGENTA = [0, 190, 200], [230, 0, 180]
 
 
 # utility function that extracts the pose from the messages of the topic "ego_state"
@@ -70,75 +70,32 @@ def _odom_pose(d):
     return p["x"], p["y"], p["theta"]
 
 
+# utility function that extracts the pose from the messages of the topic "ego_state_2"
+# (published by the fuse_filter plugin: complementary filter encoders + gyro + HTC)
+def _fused_pose(d):
+    p = d["pose"]
+    return p["x"], p["y"], p["yaw"]
+
+
 # python dictionary of topics to be drawn in the 3D view
 TRACKS = {
     "ego_state": {"name": "ego", "color": BLUE, "pose": _ego_pose},
     "htc": {"name": "vive", "color": ORANGE, "pose": _vive_pose},
     "odom_path": {"name": "odom", "color": CYAN, "pose": _odom_pose},
+    "ego_state_2": {"name": "fused", "color": MAGENTA, "pose": _fused_pose},
 }
 
-# python dictionary of the plots
-# topic -> list of (plot entity, series names, colours, values from a message)
-SERIES = {
-    "htc": [
-        (
-            "/sensors/vive",
-            ["x", "y", "yaw"],
-            [RED, PURPLE, ORANGE],
-            lambda d: list(_vive_pose(d)),
-        ),
-    ],
-    "ego_state": [
-        (
-            "/sensors/ego",
-            ["x", "y", "theta", "v", "w"],
-            [RED, PURPLE, BLUE, GREEN, GREY],
-            lambda d: (
-                list(_ego_pose(d))
-                + [d["ego_state"]["speed"], d["ego_state"]["angular_speed"]]
-            ),
-        ),
-    ],
-    "odom_path": [
-        (
-            "/sensors/odom",
-            ["x", "y", "theta", "v", "w"],
-            [RED, PURPLE, CYAN, GREEN, GREY],
-            lambda d: list(_odom_pose(d)) + [d["speed"], d["angular_speed"]],
-        ),
-    ],
-    "driver": [
-        (
-            "/sensors/ticks",
-            ["left", "right"],
-            [RED, BLUE],
-            lambda d: [d["encoders"]["left"], d["encoders"]["right"]],
-        ),
-        (
-            "/sensors/wheels",
-            ["left", "right"],
-            [RED, BLUE],
-            lambda d: [d["speeds"]["left"], d["speeds"]["right"]],
-        ),
-    ],
-    "calibrated_imu": [
-        (
-            "/sensors/imu",
-            ["acc_x", "acc_y", "gyro"],
-            [RED, PURPLE, GREEN],
-            lambda d: [d["acc_x"], d["acc_y"], d["gyro"]],
-        ),
-    ],
+# time-series plots: entity path -> (title, index of the pose component)
+# every track of TRACKS logs one line in each plot, at <path>/<track name>
+PLOTS = {
+    "/plots/x": ("x [m]", 0),
+    "/plots/y": ("y [m]", 1),
+    "/plots/theta": ("heading [rad], wrapped to (-pi, pi]", 2),
 }
 
-PLOT_TITLES = {
-    "/sensors/vive": "Vive (htc): x, y [m], yaw [rad]",
-    "/sensors/ego": "ego_state: x, y [m], theta [rad], v, w",
-    "/sensors/odom": "odom_path: x, y [m], theta [rad], v, w",
-    "/sensors/ticks": "Encoders: ticks",
-    "/sensors/wheels": "Wheel speeds",
-    "/sensors/imu": "IMU: acc [m/s2], gyro [rad/s]",
-}
+
+def _wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
 
 
 # utility function to import the right rerun version
@@ -178,7 +135,7 @@ def _blueprint(window):
             axis_x=rrb.TimeAxis(view_range=moving),
             plot_legend=rrb.PlotLegend(corner="LeftTop"),
         )
-        for path, title in PLOT_TITLES.items()
+        for path, (title, _) in PLOTS.items()
     ]
     world = rrb.Spatial3DView(
         name="Trajectories",
@@ -199,7 +156,7 @@ def _blueprint(window):
     )
     left = rrb.Vertical(world, legend, row_shares=[8, 1])
     return rrb.Blueprint(
-        rrb.Horizontal(left, rrb.Vertical(*plots), column_shares=[1, 3]),
+        rrb.Horizontal(left, rrb.Vertical(*plots), column_shares=[3, 2]),
         collapse_panels=True,
     )
 
@@ -249,10 +206,10 @@ def setup():
     # x, y on the ground, z up: the 3D grid lies on the XY plane
     rr.log("/world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
     _log_legend()
-    # names and colours of the plotted series, once
-    for specs in SERIES.values():
-        for path, names, colors, _ in specs:
-            rr.log(path, rr.SeriesLines(names=names, colors=colors), static=True)
+    # name and colour of every line of the plots, once (same colour as the track)
+    for path in PLOTS:
+        for t in TRACKS.values():
+            rr.log(f"{path}/{t['name']}", rr.SeriesLines(names=t["name"], colors=t["color"]), static=True)
     print(
         f"[rerun_sink] rerun-sdk {rr.__version__}, "
         f"{'saving to ' + output if output else 'viewer spawned'}",
@@ -264,6 +221,8 @@ def _draw_track(track, d):
     s = mads.state
     x, y, th = track["pose"](d)
     name, color = track["name"], track["color"]
+    for plot, (_, i) in PLOTS.items():
+        rr.log(f"{plot}/{name}", rr.Scalars((x, y, _wrap(th))[i]))
     path = s["path"][mads.topic]
     path.append([x, y, 0.0])
     if len(path) == 1:  # first sample: start marker
@@ -295,16 +254,13 @@ def _draw_track(track, d):
 
 
 def deal_with_data():
-    if rr is None or mads.topic not in SERIES:
+    if rr is None or mads.topic not in TRACKS:
         return
     d = mads.data
     if "timecode" in d:  # robot time, seconds since midnight
         rr.set_time("time", duration=d["timecode"])
     try:
-        if mads.topic in TRACKS:
-            _draw_track(TRACKS[mads.topic], d)
-        for path, _, _, values in SERIES[mads.topic]:
-            rr.log(path, rr.Scalars(values(d)))
+        _draw_track(TRACKS[mads.topic], d)
     except (KeyError, IndexError, TypeError):
         return  # message without the expected fields
 
