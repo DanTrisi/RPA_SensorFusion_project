@@ -13,7 +13,14 @@ Regenerate that skill for a newer MADS with `mads plugin --update`.
 
 ## This plugin
 
-<Describe what this plugin does: what it reads, what it publishes, and why.>
+This plugin estimates the planar pose of the walker by fusing the wheel
+encoders (`driver`), the gyro (`calibrated_imu`) and the HTC Vive tracker
+(`htc`). It is event-driven : each `driver` message triggers one step
+and one publish on `ego_state_1`; IMU and HTC messages only update internal
+state (`load_data` returns `retry`). Time comes from `timestamp.$date` of each
+message, never from the arrival time or `timecode`.
+
+Status: step 1 of 7 (shell) — it publishes timing information, no pose yet.
 
 - Behavior: **filter** — host agent `mads filter`
 - Class: `Async_fusionPlugin` in [`src/async_fusion.cpp`](src/async_fusion.cpp)
@@ -22,17 +29,33 @@ Regenerate that skill for a newer MADS with `mads plugin --update`.
 
 ## Parameters
 
-<List every INI key the plugin reads, its type, default and unit. Keep this
-table and the README in sync — it is the plugin's public interface.>
+All three keys are required: if any is missing, not a number, or not > 0,
+`info()` shows `ERROR` and the first `load_data()` returns `critical`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-|  |  |  |  |
+| `wheel_radius` | number | required | wheel radius [m] (0.088) |
+| `wheel_base` | number | required | distance between the wheels [m] (0.88) |
+| `imu.sigma_gyro` | number | required | gyro noise std dev [rad/s] (0.01); `imu = { sigma_gyro = 0.01 }` in the INI |
+
+Also set in `[async_fusion]`: `sub_topic = ["driver", "calibrated_imu", "htc"]`,
+`pub_topic = "ego_state_1"`. No `period` (free run).
 
 ## Output frames
 
-<Describe the JSON the plugin publishes (or consumes, for a sink): the fields,
-their units, and the topic they go to.>
+Topic: `ego_state_1`, one frame per valid `driver` message (except the first,
+which only sets the time reference).
+
+| Field | Type | Unit | Meaning |
+|---|---|---|---|
+| `t` | number | s | time of this driver message, seconds since local midnight |
+| `dt` | number | s | time since the previous driver message (midnight wrap handled) |
+| `n_imu` | integer | — | valid IMU messages received since the previous driver |
+| `n_htc` | integer | — | valid HTC messages received since the previous driver |
+| `agent_id` | string | — | present when the agent has an id |
+
+`timestamp`/`timecode` are added by MADS at publish time (step 1); from step 2
+the plugin copies the driver's ones.
 
 ## Conventions for this project
 
@@ -52,10 +75,12 @@ their units, and the topic they go to.>
 
 ## Build and test
 
-```sh
+Windows (multi-config generator, so `--config Release`):
+
+```powershell
 cmake -Bbuild -DCMAKE_INSTALL_PREFIX="$(mads -p)"
-cmake --build build -j4
-./build/async_fusion                       # the standalone test driver
-mads inspect_plugin build/async_fusion.plugin
-mads filter build/async_fusion.plugin
+cmake --build build --config Release
+.\build\Release\async_fusion.exe            # the standalone test driver
+mads inspect_plugin build/Release/async_fusion.plugin
+mads filter build/Release/async_fusion.plugin -n async_fusion
 ```
