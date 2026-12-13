@@ -83,6 +83,17 @@ static std::optional<double> positive(json const &obj, char const *key) {
     return value;
 }
 
+// finite numeric value of obj[key] (any sign), nullopt otherwise. Never throws.
+static std::optional<double> finite(json const &obj, char const *key) {
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number())
+        return std::nullopt;
+    double const value = it->get<double>();
+    if (!std::isfinite(value))
+        return std::nullopt;
+    return value;
+}
+
 /*
 integer encoders[key] of a driver message as int64, nullopt if missing or not an integer. Never
 throws.
@@ -148,6 +159,15 @@ public:
                 return return_type::retry; // only the driver should call the process()
             }
             if (topic == "calibrated_imu") {
+                auto omega = finite(input, "gyro"); // [rad/s] yaw rate, CCW positive
+                if (!omega) {
+                    _error = "calibrated_imu message without a numeric gyro";
+                    return return_type::error;
+                }
+                if (!_fusion.onImu(*t, *omega)) {
+                    _error = "non-increasing calibrated_imu timestamp: sample ignored";
+                    return return_type::error;
+                }
                 ++_n_imu;
                 return return_type::retry; // only the driver should call the process()
             }
@@ -217,7 +237,16 @@ public:
 
             out["pose"] = {{"x", p.x}, {"y", p.y}, {"yaw", p.delta}}; // [m], [m], [rad] unwrapped
             out["odom"] = {{"ds", _fusion.getDS()},                      // last step [m]
-                           {"d_delta", _fusion.getDDelta()}};            // last step [rad]
+                           {"d_delta", _fusion.getDDelta()}};            // last step, encoders [rad]
+            AttitudeStep const &a = _fusion.getStep(); // encoder-gyro fusion of this step
+            out["attitude"] = {{"d_delta_E", a.d_delta_E},   // [rad]
+                               {"d_delta_G", a.d_delta_G},   // [rad], 0 if !gyro_ok
+                               {"d_delta_EG", a.d_delta_EG}, // [rad] used for the pose
+                               {"mu", a.mu},
+                               {"rho", a.rho},
+                               {"xi", a.xi},
+                               {"w_gyro", a.w_gyro},
+                               {"gyro_ok", a.gyro_ok}};
             out["t"] = _t_in;      // [s] since midnight, of this driver message
             out["dt"] = dt;        // [s] since the previous driver message
             out["n_imu"] = _n_imu; // IMU messages received since the previous driver
@@ -252,6 +281,12 @@ public:
             Filter::set_params(params);
             // Defaults for parameters
             _params["ticks_per_rev"] = 4096;
+            Parameters const def; // defaults of the encoder-gyro fusion
+            _params["imu"]["bias"] = def.gyro_bias;       // nested: merge_patch keeps sigma_gyro
+            _params["imu"]["max_age"] = def.gyro_max_age; //   from the INI next to these
+            _params["xi_straight"] = def.xi_straight;
+            _params["xi_turn"] = def.xi_turn;
+            _params["rho_speed_ref"] = def.rho_speed_ref;
 
             _params.merge_patch(params);
 
@@ -271,22 +306,39 @@ public:
             if (!w)
                 add("wheel_base");
 
-            std::optional<double> s;
+            std::optional<double> s, bias, max_age;
             auto it = _params.find("imu");
-            if (it != _params.end() && it->is_object())
+            if (it != _params.end() && it->is_object()) {
                 s = positive(*it, "sigma_gyro");
+                bias = finite(*it, "bias"); // any sign
+                max_age = positive(*it, "max_age");
+            }
             if (!s)
                 add("imu.sigma_gyro");
+            if (!bias)
+                add("imu.bias (finite number)");
+            if (!max_age)
+                add("imu.max_age");
+
+            auto xs = finite(_params, "xi_straight");
+            if (!xs || *xs < 0)
+                add("xi_straight (>= 0)");
+            auto xt = finite(_params, "xi_turn");
+            if (!xt || *xt < 0)
+                add("xi_turn (>= 0)");
+            auto vr = positive(_params, "rho_speed_ref");
+            if (!vr)
+                add("rho_speed_ref");
 
             if (bad.empty()) {
                 _sigma_gyro = *s;
                 _configured = true;
                 _config_error.clear();
-                _fusion_parameters = Parameters{*r, *w, *t};
+                _fusion_parameters = Parameters{*r, *w, *t, *bias, *max_age, *xs, *xt, *vr};
                 _fusion = AsyncFusion(_fusion_parameters);
             } else {
                 _configured = false;
-                _config_error = "async_fusion: missing or not > 0: " + bad;
+                _config_error = "async_fusion: missing or invalid (> 0 unless stated): " + bad;
                 _error = _config_error;
             }
             _t_prev.reset();
@@ -313,6 +365,11 @@ public:
             {"wheel_base [m]", fmt(_fusion_parameters.wheel_base)},
             {"ticks_per_rev [ticks/rev]", fmt(_fusion_parameters.ticks_per_rev)},
             {"imu.sigma_gyro [rad/s]", fmt(_sigma_gyro)},
+            {"imu.bias [rad/s]", fmt(_fusion_parameters.gyro_bias)},
+            {"imu.max_age [s]", fmt(_fusion_parameters.gyro_max_age)},
+            {"xi_straight / xi_turn", fmt(_fusion_parameters.xi_straight) + " / " +
+                                          fmt(_fusion_parameters.xi_turn)},
+            {"rho_speed_ref [m/s]", fmt(_fusion_parameters.rho_speed_ref)},
             {"time base", "timestamp.$date (s since midnight)"},
         };
     }
@@ -385,6 +442,11 @@ json msg(double s) {
 json drv(json m, std::int64_t left = 37000, std::int64_t right = 34000) {
     m["encoders"] = {{"left", left}, {"right", right}};
     m["timecode"] = 30631.4;
+    return m;
+}
+// calibrated_imu message: m plus the gyro yaw rate [rad/s]
+json imu(json m, double gyro = 0.0) {
+    m["gyro"] = gyro;
     return m;
 }
 
@@ -480,12 +542,12 @@ int main(int argc, char const *argv[]) {
     // ---- 3. normal sequence --------------------------------------------------
     Async_fusionPlugin f;
     f.set_params(good_params());
-    check(f.load_data(msg(0), "calibrated_imu") == rt::retry, "seq: imu -> retry");
+    check(f.load_data(imu(msg(0)), "calibrated_imu") == rt::retry, "seq: imu -> retry");
     check(f.load_data(msg(0), "htc") == rt::retry, "seq: htc -> retry");
     check(f.load_data(drv(msg(0)), "driver") == rt::success, "seq: first driver load_data -> success");
     check(f.process(out) == rt::retry, "seq: first driver process -> retry (no dt yet)");
-    f.load_data(msg(0.002), "calibrated_imu");
-    f.load_data(msg(0.004), "calibrated_imu");
+    f.load_data(imu(msg(0.002)), "calibrated_imu");
+    f.load_data(imu(msg(0.004)), "calibrated_imu");
     f.load_data(msg(0.005), "htc");
     check(f.load_data(drv(msg(0.008)), "driver") == rt::success,
           "seq: second driver load_data -> success");
@@ -538,7 +600,7 @@ int main(int argc, char const *argv[]) {
     }
     {
         // bag restarted while the plugin runs: 50 s back in time
-        f.load_data(msg(0.036), "calibrated_imu"); // counted before the jump...
+        f.load_data(imu(msg(0.036)), "calibrated_imu"); // counted before the jump...
         check(f.load_data(drv(msg_date("2026-10-08T07:59:10.000+0200")), "driver") == rt::success,
               "replay: restarted driver load_data -> success");
         check(f.process(out) == rt::error && error_has(f, "jump"),
@@ -701,6 +763,192 @@ int main(int argc, char const *argv[]) {
             check(p.x == 0 && p.y == 0 && p.delta == 0 && a.getDS() == 0 && a.getDDelta() == 0,
                   "fusion: reset -> pose, ds and d_delta back to 0");
         }
+    }
+
+    // ---- 7. encoder-gyro attitude (pure math, no plugin) --------------------
+    // Times in integer ms (t = ms / 1000), IMU every 20 ms, driver every 8 ms,
+    // as in the bag. At an instant with both, the IMU is processed first.
+    {
+        Parameters const prm{0.088, 0.88, 4096}; // fusion parameters at their defaults
+        double const k = 2 * kPi * prm.wheel_radius / prm.ticks_per_rev; // [m/tick]
+        std::int64_t const L0 = 37000, R0 = 34000;
+        auto ms = [](int i) { return i / 1000.0; };
+
+        {
+            // constant rate 0.5 rad/s, robot standing: every driver step sees exactly
+            // 0.5 * 8 ms from the gyro, and the pose ignores it (rho = 0)
+            AsyncFusion a(prm);
+            a.onImu(0, 0.5);
+            a.onImu(ms(20), 0.5);
+            a.reset(ms(20), L0, R0);
+            int bad_g = 0, bad_eg = 0;
+            for (int i = 21; i <= 220; ++i) {
+                if (i % 20 == 0)
+                    a.onImu(ms(i), 0.5);
+                if ((i - 20) % 8 == 0) {
+                    a.onDriver(ms(i), L0, R0);
+                    AttitudeStep const &s = a.getStep();
+                    if (!s.gyro_ok || !close_to(s.d_delta_G, 0.5 * 0.008, 1e-12))
+                        ++bad_g;
+                    if (s.rho != 0 || s.d_delta_EG != 0)
+                        ++bad_eg;
+                }
+            }
+            check(bad_g == 0, "gyro: constant 0.5 rad/s -> d_delta_G = 0.004 rad in every 8 ms step");
+            check(bad_eg == 0 && a.getPose().delta == 0,
+                  "gyro: standing still -> rho = 0, the gyro is ignored, delta stays 0");
+        }
+        {
+            // ramp omega = 2t: the per-step increments hold the last rate (error), but
+            // their sum telescopes to the exact integral t1^2 - t0^2 when the last
+            // driver coincides with an IMU sample
+            AsyncFusion a(prm);
+            a.onImu(0, 0);
+            a.onImu(ms(20), 2 * ms(20));
+            a.reset(ms(20), L0, R0);
+            double sum = 0;
+            for (int i = 21; i <= 220; ++i) {
+                if (i % 20 == 0)
+                    a.onImu(ms(i), 2 * ms(i));
+                if ((i - 20) % 8 == 0) {
+                    a.onDriver(ms(i), L0, R0);
+                    sum += a.getStep().d_delta_G;
+                }
+            }
+            double const exact = ms(220) * ms(220) - ms(20) * ms(20);
+            check(close_to(sum, exact, 1e-12),
+                  "gyro: ramp 2t, sum of the steps = exact integral " + std::to_string(exact));
+        }
+        {
+            // driver older than the last IMU sample: trapezoid on the interpolated rate
+            AsyncFusion a(prm);
+            a.onImu(0, 0);
+            a.reset(0, L0, R0);
+            a.onImu(ms(20), 1.0);
+            a.onDriver(ms(10), L0, R0);
+            check(a.getStep().gyro_ok && close_to(a.getStep().d_delta_G, 0.0025, 1e-12),
+                  "gyro: driver between two samples -> interpolated, 0.0025 rad");
+        }
+        {
+            // bias: omega = b_G -> no rotation
+            Parameters p = prm;
+            p.gyro_bias = 0.5;
+            AsyncFusion a(p);
+            a.onImu(0, 0.5);
+            a.reset(0, L0, R0);
+            a.onImu(ms(20), 0.5);
+            a.onDriver(ms(16), L0, R0);
+            check(close_to(a.getStep().d_delta_G, 0, 1e-12), "gyro: omega = bias -> d_delta_G = 0");
+        }
+        {
+            // the weights, with the gyro saying 1 rad/s and the encoders something else
+            auto step = [&](std::int64_t dl, std::int64_t dr) {
+                AsyncFusion a(prm);
+                a.onImu(0, 1.0);
+                a.reset(0, L0, R0);
+                a.onImu(ms(20), 1.0);
+                a.onDriver(ms(8), L0 + dl, R0 + dr);
+                return a.getStep();
+            };
+            auto consistent = [](AttitudeStep const &s) {
+                return close_to(s.w_gyro, s.xi * s.xi / (1 + s.xi * s.xi), 1e-12) &&
+                       close_to(s.d_delta_EG,
+                                (1 - s.w_gyro) * s.d_delta_E + s.w_gyro * s.d_delta_G, 1e-15);
+            };
+            AttitudeStep const spin = step(-10, +10); // turning on the spot at 0.17 m/s
+            check(spin.gyro_ok && close_to(spin.d_delta_G, 0.008, 1e-12) && spin.mu > 0.999 &&
+                      spin.rho > 0.99 && spin.w_gyro > 0.93 && consistent(spin),
+                  "weights: spin on the spot -> mu ~ 1, xi ~ 4, gyro weight " +
+                      std::to_string(spin.w_gyro));
+            check(close_to(spin.d_delta_E, 20 * k / prm.wheel_base, 1e-15),
+                  "weights: spin -> d_delta_E from the encoders unchanged");
+            AttitudeStep const straight = step(+10, +10);
+            check(straight.mu < 1e-6 && straight.w_gyro > 0.05 && straight.w_gyro < 0.06 &&
+                      consistent(straight),
+                  "weights: straight -> mu = 0, xi ~ 0.25, gyro weight " +
+                      std::to_string(straight.w_gyro));
+            AttitudeStep const rest = step(0, 0);
+            check(rest.rho == 0 && rest.xi == 0 && rest.w_gyro == 0 && rest.d_delta_EG == 0,
+                  "weights: standing -> rho = xi = 0, encoders only (no gyro drift)");
+            AttitudeStep const slow = step(+1, +2); // 1-2 ticks: mu is noisy, rho small
+            check(slow.rho > 0.3 && slow.rho < 0.5 && slow.w_gyro < spin.w_gyro && consistent(slow),
+                  "weights: 1-2 ticks per step -> rho " + std::to_string(slow.rho) +
+                      " (2.5 cm/s) damps the noisy mu");
+        }
+        {
+            // gyro lost: no sample, or older than gyro_max_age -> encoders only
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onDriver(ms(8), L0 - 10, R0 + 10);
+            check(!a.getStep().gyro_ok && a.getStep().d_delta_EG == a.getStep().d_delta_E,
+                  "gyro lost: no IMU at all -> d_delta_EG = d_delta_E");
+            AsyncFusion b(prm);
+            b.onImu(0, 1.0);
+            b.reset(0, L0, R0);
+            b.onDriver(ms(200), L0 - 10, R0 + 10);
+            check(!b.getStep().gyro_ok && b.getStep().d_delta_EG == b.getStep().d_delta_E,
+                  "gyro lost: last sample 200 ms old -> encoders only");
+        }
+        {
+            // IMU timestamps: duplicate / out of order rejected, a jump restarts the integral
+            AsyncFusion a(prm);
+            check(a.onImu(ms(20), 1.0), "imu time: first sample accepted");
+            check(!a.onImu(ms(20), 1.0), "imu time: duplicate rejected");
+            check(!a.onImu(ms(10), 1.0), "imu time: 10 ms in the past rejected");
+            a.reset(ms(20), L0, R0);
+            check(a.onImu(-50.0, 1.0), "imu time: 50 s back (bag restarted) -> accepted, restart");
+            a.onDriver(ms(28), L0, R0); // driver still in the old time: gyro sample too far
+            check(!a.getStep().gyro_ok, "imu time: after the restart, no gyro reference");
+            AsyncFusion b(prm);
+            b.onImu(0, 1.0);
+            b.reset(0, L0, R0);
+            b.onImu(ms(500), 1.0); // 0.5 s of silence -> restart
+            b.onDriver(ms(504), L0, R0);
+            check(!b.getStep().gyro_ok, "imu time: after a 0.5 s gap, one step without gyro...");
+            b.onImu(ms(520), 1.0);
+            b.onDriver(ms(512), L0, R0);
+            check(b.getStep().gyro_ok && close_to(b.getStep().d_delta_G, 0.008, 1e-12),
+                  "imu time: ...then the gyro is back");
+        }
+    }
+
+    // ---- 8. calibrated_imu in the plugin ------------------------------------
+    {
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        check(g.load_data(msg(0), "calibrated_imu") == rt::error && error_has(g, "gyro"),
+              "imu msg: without gyro -> error");
+        json m = imu(msg(0));
+        m["gyro"] = "fast";
+        check(g.load_data(m, "calibrated_imu") == rt::error, "imu msg: gyro is a string -> error");
+        check(g.load_data(imu(msg(0), 1.0), "calibrated_imu") == rt::retry, "imu msg: valid -> retry");
+        check(g.load_data(imu(msg(0), 1.0), "calibrated_imu") == rt::error,
+              "imu msg: duplicate timestamp -> error");
+
+        g.load_data(drv(msg(0.008)), "driver");
+        g.process(out);                                         // reference
+        g.load_data(imu(msg(0.020), 1.0), "calibrated_imu");
+        g.load_data(drv(msg(0.016), 37000 - 10, 34000 + 10), "driver"); // spinning
+        check(g.process(out) == rt::success && out.contains("attitude") &&
+                  out["attitude"].value("gyro_ok", false),
+              "imu msg: driver output has attitude with gyro_ok = true");
+        check(close_to(out["attitude"].value("d_delta_G", -1.0), 0.008, 1e-9) && // t ~ 28800 s: double resolution ~4e-12 s
+                  close_to(out["pose"].value("yaw", -1.0),
+                           out["attitude"].value("d_delta_EG", -2.0), 1e-15),
+              "imu msg: d_delta_G = 1 rad/s * 8 ms, yaw = d_delta_EG");
+    }
+    {
+        Async_fusionPlugin g;
+        json p = good_params();
+        p["xi_turn"] = -1;
+        g.set_params(p);
+        check(g.load_data(drv(msg(0)), "driver") == rt::critical && error_has(g, "xi_turn"),
+              "config: xi_turn < 0 -> critical");
+        p = good_params();
+        p["imu"]["bias"] = 0.0004;
+        g.set_params(p);
+        check(g.info()["imu.bias [rad/s]"] == "0.0004" && g.info()["imu.sigma_gyro [rad/s]"] == "0.01",
+              "config: imu.bias override kept next to imu.sigma_gyro (merge_patch)");
     }
 
     // ---- result --------------------------------------------------------------

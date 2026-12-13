@@ -20,7 +20,8 @@ and one publish on `ego_state_1`; IMU and HTC messages only update internal
 state (`load_data` returns `retry`). Time comes from `timestamp.$date` of each
 message, never from the arrival time or `timecode`.
 
-Status: step 2 of 7 — encoder-only odometry (no gyro, no HTC yet). The math is in
+Status: step 3 of 7 — attitude from encoders + gyro (slides 20-26), position from
+the encoders with that attitude; no HTC yet. The math is in
 [`src/async_fusion.hpp`](src/async_fusion.hpp) (class `AsyncFusion`, no MADS, no JSON);
 `src/async_fusion.cpp` is the shell: parsing, timing checks, output.
 
@@ -31,17 +32,27 @@ Status: step 2 of 7 — encoder-only odometry (no gyro, no HTC yet). The math is
 
 ## Parameters
 
-`wheel_radius`, `wheel_base` and `imu.sigma_gyro` are required; `ticks_per_rev`
-is optional (default 4096). If a required key is missing, or any key is not a
-number or not > 0, `info()` shows `ERROR` and the first `load_data()` returns
-`critical`.
+`wheel_radius`, `wheel_base` and `imu.sigma_gyro` are required; the others are
+optional. If a required key is missing, or any key is not a number or out of its
+range (> 0 unless stated), `info()` shows `ERROR` and the first `load_data()`
+returns `critical`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `wheel_radius` | number | required | wheel radius [m] (0.088) |
 | `wheel_base` | number | required | distance between the wheels [m] (0.88) |
 | `ticks_per_rev` | number | 4096 | number of encoder ticks per revolution [ticks/rev] (4096) |
-| `imu.sigma_gyro` | number | required | gyro noise std dev [rad/s] (0.01); `imu = { sigma_gyro = 0.01 }` in the INI |
+| `imu.sigma_gyro` | number | required | gyro noise std dev [rad/s] (0.01); `imu = { sigma_gyro = 0.01 }` in the INI. Validated, **not used yet**: the slides leave f_ξ free and ξ is set by `xi_straight`/`xi_turn` |
+| `imu.bias` | number, any sign | 0 | gyro zero-rate bias b_G [rad/s], subtracted from every sample (≈ 4e-4 at rest on test_3) |
+| `imu.max_age` | number | 0.1 | [s] a gyro sample farther than this from the driver instant is lost: that step uses the encoders only; a gap or jump larger than this between IMU samples restarts the gyro integral |
+| `xi_straight` | number ≥ 0 | 0.25 | ξ_R = σ_E/σ_G on a straight path (μ = 0): encoders weigh 94 % |
+| `xi_turn` | number ≥ 0 | 4 | ξ_R turning on the spot (μ = 1): gyro weighs 94 % |
+| `rho_speed_ref` | number | 0.05 | [m/s] mean wheel speed v at which ρ = tanh(v / v_ref) = 0.76; ρ → 0 standing, so the gyro is ignored at rest |
+
+Attitude fusion of one driver step: μ = |Δs_R − Δs_L| / (|Δs_R| + |Δs_L| + ε),
+ρ = tanh(v / rho_speed_ref), ξ = ρ·(xi_straight + (xi_turn − xi_straight)·μ),
+Δδ^EG = Δδ^E/(1+ξ²) + ξ²·Δδ^G/(1+ξ²). Δδ^G is the trapezoidal integral of
+(ω − b_G) between the two driver instants, interpolated on the IMU sample times.
 
 Also set in `[async_fusion]`: `sub_topic = ["driver", "calibrated_imu", "htc"]`,
 `pub_topic = "ego_state_1"`. No `period` (free run).
@@ -59,13 +70,15 @@ after an encoder jump (> 1024 ticks in one step); the last two also emit an
 | `pose.x`, `pose.y` | number | m | position of the wheel midpoint |
 | `pose.yaw` | number | rad | heading δ, counter-clockwise positive, **not wrapped** |
 | `odom.ds` | number | m | displacement of the wheel midpoint in the last step |
-| `odom.d_delta` | number | rad | heading change in the last step |
+| `odom.d_delta` | number | rad | heading change in the last step, from the encoders |
+| `attitude.d_delta_E`, `.d_delta_G`, `.d_delta_EG` | number | rad | encoder, gyro (bias removed, 0 without gyro) and fused heading change of the last step; `pose.yaw` integrates `d_delta_EG` |
+| `attitude.mu`, `.rho`, `.xi`, `.w_gyro` | number | — | maneuver index, motion index, ξ_R and gyro weight ξ²/(1+ξ²) of the last step |
+| `attitude.gyro_ok` | bool | — | a valid gyro increment was used in the last step |
 | `t` | number | s | time of this driver message, seconds since local midnight |
 | `dt` | number | s | time since the previous driver message (midnight wrap handled) |
 | `n_imu` | integer | — | valid IMU messages received since the previous driver |
 | `n_htc` | integer | — | valid HTC messages received since the previous driver |
 | `agent_id` | string | — | present when the agent has an id |
-
 | `timestamp`, `timecode` | object, number | — | copied from the driver message, so a bag replay keeps the bag's time |
 
 ## Conventions for this project
