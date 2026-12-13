@@ -71,13 +71,13 @@ enabled = false
 command = "mads filter ../fuse_filter/plugin/build/fuse_filter.plugin -n fuse_filter"
 after = "broker"
 tty = true
-enabled = false
+enabled = true
 
 [rerun_sink]
 command = "python scripts/mads_run.py -n rerun_sink -m rerun_sink"
 after = "broker"
 tty = true
-enabled = false
+enabled = true
 
 [dashboard]
 # MADS v3 live dashboard (layout is saved on exit)
@@ -93,5 +93,9 @@ enabled = false   # start it by hand (Start button) once the viewers are open
 
 
 [async_fusion]
+# this project's plugin: driver + calibrated_imu + htc -> ego_state_1
+# (stop it before rebuilding: a running filter locks the .plugin, LNK1104)
 command = "mads filter plugins/async_fusion/build/Release/async_fusion.plugin -n async_fusion"
-enabled = false
+after = "broker"
+tty = true
+enabled = true

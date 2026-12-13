@@ -9,8 +9,8 @@ Left, one 3D view seen from above (z up):
   /world/ego/heading  blue arrow     current heading theta
   /world/vive/...     orange         same for the Vive tracker (htc)
   /world/odom/...     cyan           same for the encoder odometry (odom_path)
-  /world/fused/...    magenta        same for the complementary filter (ego_state_2, fuse_filter plugin)
-  /world/async/...    red            same for the async_fusion plugin (ego_state_1)
+  /world/fuse_filter/...   magenta   same for the colleague's fuse_filter plugin (ego_state_2)
+  /world/async_fusion/...  red       same for the async_fusion plugin (ego_state_1)
   /world/*/start      green square   first position received
   /legend             small 2D view under the 3D one: colour -> trajectory name
                       (Rerun 3D views have no legend)
@@ -22,7 +22,8 @@ one line per trajectory of the 3D view (same colours), to compare them:
                         (ego_state.theta and the odometry are not wrapped)
 
 Section [rerun_sink] in mads.ini:
-  sub_topic    = ["ego_state", "htc", "odom_path", "ego_state_2", "ego_state_1"]   (the topics of TRACKS)
+  sub_topic    = ["ego_state", "ego_state_1", "ego_state_2"]   any subset of the topics of TRACKS:
+                 only these get a track, a legend entry and a plot line
   rerun_venv   = ".venv"   venv holding rerun-sdk (same version as the viewer),
                            relative to the cwd
   strip_every  = 5         re-log the path line every N messages (lighter viewer)
@@ -83,8 +84,8 @@ TRACKS = {
     "ego_state": {"name": "ego", "color": BLUE, "pose": _ego_pose},
     "htc": {"name": "vive", "color": ORANGE, "pose": _vive_pose},
     "odom_path": {"name": "odom", "color": CYAN, "pose": _odom_pose},
-    "ego_state_2": {"name": "fused", "color": MAGENTA, "pose": _fused_pose},
-    "ego_state_1": {"name": "async", "color": RED, "pose": _fused_pose},
+    "ego_state_2": {"name": "fuse_filter", "color": MAGENTA, "pose": _fused_pose},
+    "ego_state_1": {"name": "async_fusion", "color": RED, "pose": _fused_pose},
 }
 
 # time-series plots: entity path -> (title, index of the pose component)
@@ -120,7 +121,7 @@ def _import_rerun(venv):
 
 # layout of the viewer (blueprint)
 # window is the time window displayed in the time series plots
-def _blueprint(window):
+def _blueprint(window, legend):
     import rerun.blueprint as rrb
 
     moving = rrb.TimeRange(
@@ -150,7 +151,7 @@ def _blueprint(window):
     )
     # Rerun 3D views have no legend: a small 2D view with coloured markers +
     # names, docked in the bottom corner under the 3D view, acts as one
-    n = len(LEGEND)
+    n = len(legend)
     legend = rrb.Spatial2DView(
         name="Legend",
         origin="/legend",
@@ -163,13 +164,12 @@ def _blueprint(window):
     )
 
 
-# legend entries of the 3D view: (label, colour)
-LEGEND = [(f"{t['name']}  ({topic})", t["color"]) for topic, t in TRACKS.items()] + [
-    ("start", GREEN)
-]
+def _legend(active):
+    # legend entries of the 3D view, only for the subscribed tracks: (label, colour)
+    return [(f"{TRACKS[t]['name']}  ({t})", TRACKS[t]["color"]) for t in active] + [("start", GREEN)]
 
 
-def _log_legend():
+def _log_legend(LEGEND):
     rr.log(
         "/legend",
         rr.Points2D(
@@ -191,9 +191,11 @@ def setup():
     s = mads.state
     s["every"] = max(1, int(p.get("strip_every", 5)))
     s["arrow"] = float(p.get("arrow_length", 0.3))
-    s["path"] = {t: [] for t in TRACKS}
+    # only the tracks of the topics in sub_topic get a legend entry and a plot line
+    active = [t for t in TRACKS if t in p.get("sub_topic", list(TRACKS))] or list(TRACKS)
+    s["path"] = {t: [] for t in active}
     s["count"] = 0
-    blueprint = _blueprint(float(p.get("window", 10)))
+    blueprint = _blueprint(float(p.get("window", 10)), _legend(active))
 
     rr.init("MADS rerun_sink")
     output = p.get("output", "")
@@ -207,10 +209,10 @@ def setup():
         rr.send_blueprint(blueprint, make_active=True, make_default=True)
     # x, y on the ground, z up: the 3D grid lies on the XY plane
     rr.log("/world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-    _log_legend()
+    _log_legend(_legend(active))
     # name and colour of every line of the plots, once (same colour as the track)
     for path in PLOTS:
-        for t in TRACKS.values():
+        for t in (TRACKS[k] for k in active):
             rr.log(f"{path}/{t['name']}", rr.SeriesLines(names=t["name"], colors=t["color"]), static=True)
     print(
         f"[rerun_sink] rerun-sdk {rr.__version__}, "
@@ -256,7 +258,7 @@ def _draw_track(track, d):
 
 
 def deal_with_data():
-    if rr is None or mads.topic not in TRACKS:
+    if rr is None or mads.topic not in mads.state["path"]:
         return
     d = mads.data
     if "timecode" in d:  # robot time, seconds since midnight
