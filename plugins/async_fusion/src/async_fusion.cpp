@@ -22,9 +22,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <vector>
 
 // Define the name of the plugin
 #ifndef PLUGIN_NAME
@@ -295,12 +298,18 @@ public:
                                {"xi", a.xi},
                                {"w_gyro", a.w_gyro},
                                {"gyro_ok", a.gyro_ok}};
-            if (_fusion.hasHtc()) { // last HTC sample, arena frame (not used by the pose yet)
+            HtcStatus const &hs = _fusion.getHtcStatus();
+            if (_fusion.hasHtc()) { // last received HTC sample, arena frame, and its fate
                 HtcSample const &h = _fusion.getHtc();
-                double age = _t_in - h.t; // [s] > 0: the sample is older than this driver
-                if (age < -43200)
-                    age += 86400; // midnight
-                out["htc"] = {{"x", h.x}, {"y", h.y}, {"yaw", h.yaw}, {"age", age}};
+                out["htc"] = {{"x", h.x},
+                              {"y", h.y},
+                              {"yaw", h.yaw},             // unwrapped
+                              {"age", hs.age},            // [s] since the last ACCEPTED sample
+                              {"stale", hs.stale},        // correction coasting
+                              {"accepted", hs.last_accepted}, // the last sample passed the gate
+                              {"n_accepted", hs.accepted},
+                              {"n_rejected", hs.rejected},
+                              {"n_resyncs", hs.resyncs}};
             }
             out["t"] = _t_in;     // [s] since midnight, of this driver message
             out["dt"] = dt;        // [s] since the previous driver message
@@ -316,6 +325,10 @@ public:
             _n_htc = _n_imu = 0;
             if (!_agent_id.empty())
                 out["agent_id"] = _agent_id;
+            if (hs.stale) { // published, with the reason attached under 'warning'
+                _error = "HTC lost for " + fmt(hs.age) + " s: correction coasting";
+                return return_type::warning;
+            }
             return return_type::success;
         } catch (std::exception const &e) {
             _error = std::string("async_fusion: process: ") + e.what();
@@ -344,6 +357,13 @@ public:
             _params["rho_speed_ref"] = def.rho_speed_ref;
             _params["fc_delta"] = def.fc_delta;
             _params["fc_p"] = def.fc_p;
+            _params["htc"]["timeout"] = def.htc_timeout;
+            _params["htc"]["gate_yaw"] = def.gate_yaw;
+            _params["htc"]["gate_pos"] = def.gate_pos;
+            _params["htc"]["gate_pos_rate"] = def.gate_pos_rate;
+            _params["htc"]["gate_resync"] = def.gate_resync;
+            _params["htc"]["init_samples"] = def.init_samples;
+            _params["htc"]["coast_order"] = def.coast_order;
 
             _params.merge_patch(params);
 
@@ -392,6 +412,39 @@ public:
             auto fp = positive(_params, "fc_p");
             if (!fp)
                 add("fc_p");
+            std::optional<double> h_to, h_gy, h_gp, h_gr, h_rs, h_in;
+            auto hit = _params.find("htc");
+            if (hit != _params.end() && hit->is_object()) {
+                h_to = positive(*hit, "timeout");
+                h_gy = positive(*hit, "gate_yaw");
+                h_gp = positive(*hit, "gate_pos");
+                h_gr = finite(*hit, "gate_pos_rate");
+                h_rs = positive(*hit, "gate_resync");
+                auto in = hit->find("init_samples");
+                if (in != hit->end() && in->is_number_integer() && in->get<int>() >= 1)
+                    h_in = in->get<int>();
+            }
+            if (!h_to)
+                add("htc.timeout");
+            if (!h_gy)
+                add("htc.gate_yaw");
+            if (!h_gp)
+                add("htc.gate_pos");
+            if (!h_gr || *h_gr < 0)
+                add("htc.gate_pos_rate (>= 0)");
+            if (!h_rs)
+                add("htc.gate_resync");
+            if (!h_in)
+                add("htc.init_samples (integer >= 1)");
+            std::optional<int> h_co;
+            if (hit != _params.end() && hit->is_object()) {
+                auto co = hit->find("coast_order");
+                if (co != hit->end() && co->is_number_integer() && co->get<int>() >= 0 &&
+                    co->get<int>() <= 2)
+                    h_co = co->get<int>();
+            }
+            if (!h_co)
+                add("htc.coast_order (0, 1 or 2)");
 
             if (bad.empty()) {
                 _sigma_gyro = *s;
@@ -400,6 +453,14 @@ public:
                 _fusion_parameters = Parameters{*r, *w, *t, *bias, *max_age, *xs, *xt, *vr};
                 _fusion_parameters.fc_delta = *fd;
                 _fusion_parameters.fc_p = *fp;
+                _fusion_parameters.sigma_gyro = *s;
+                _fusion_parameters.htc_timeout = *h_to;
+                _fusion_parameters.gate_yaw = *h_gy;
+                _fusion_parameters.gate_pos = *h_gp;
+                _fusion_parameters.gate_pos_rate = *h_gr;
+                _fusion_parameters.gate_resync = *h_rs;
+                _fusion_parameters.init_samples = static_cast<int>(*h_in);
+                _fusion_parameters.coast_order = *h_co;
                 _fusion = AsyncFusion(_fusion_parameters);
             } else {
                 _configured = false;
@@ -435,6 +496,13 @@ public:
             {"xi_straight / xi_turn", fmt(_fusion_parameters.xi_straight) + " / " +
                                           fmt(_fusion_parameters.xi_turn)},
             {"rho_speed_ref [m/s]", fmt(_fusion_parameters.rho_speed_ref)},
+            {"htc gate yaw [rad] / pos [m] + [m/s]",
+             fmt(_fusion_parameters.gate_yaw) + " + 3*sigma_gyro*T / " +
+                 fmt(_fusion_parameters.gate_pos) + " + " + fmt(_fusion_parameters.gate_pos_rate) +
+                 "*T"},
+            {"htc timeout / resync [s], init samples",
+             fmt(_fusion_parameters.htc_timeout) + " / " + fmt(_fusion_parameters.gate_resync) +
+                 ", " + std::to_string(_fusion_parameters.init_samples)},
             {"fc_delta / fc_p [Hz]",
              fmt(_fusion_parameters.fc_delta) + " / " + fmt(_fusion_parameters.fc_p)},
             {"time base", "timestamp.$date (s since midnight)"},
@@ -546,9 +614,96 @@ bool close_to(double a, double b, double tol) {
 bool error_has(Async_fusionPlugin &f, char const *what) {
     return f.error().find(what) != std::string::npos;
 }
+
+// Offline replay (step 7): feeds a recording made with
+//   mads echo driver calibrated_imu htc --jsonl > inputs.jsonl
+// to the plugin in the recorded order, without broker, and prints every published
+// frame as one JSON line on stdout. Deterministic, a few seconds for a whole bag.
+//   async_fusion --replay inputs.jsonl [key=value ...] [--drop-htc FROM:TO ...]
+// key=value sets a parameter (dotted keys for tables: htc.gate_yaw=0.2); values
+// are parsed as JSON. --drop-htc removes the HTC samples between FROM and TO seconds
+// after the first message (simulated outages).
+int replay(int argc, char const *argv[]) {
+    json params = {{"wheel_radius", 0.088}, {"wheel_base", 0.88}, {"imu", {{"sigma_gyro", 0.01}}}};
+    std::vector<std::pair<double, double>> drops;
+    for (int i = 3; i < argc; ++i) {
+        std::string const a = argv[i];
+        if (a == "--drop-htc" && i + 1 < argc) {
+            double from = 0, to = 0;
+            if (std::sscanf(argv[++i], "%lf:%lf", &from, &to) == 2)
+                drops.push_back({from, to});
+            continue;
+        }
+        auto const eq = a.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = a.substr(0, eq), val = a.substr(eq + 1);
+        json v = json::parse(val, nullptr, false);
+        if (v.is_discarded())
+            v = val;
+        std::string ptr = "/" + key;
+        for (char &c : ptr)
+            if (c == '.')
+                c = '/';
+        params[json::json_pointer(ptr)] = v;
+    }
+    Async_fusionPlugin f;
+    f.set_params(params);
+    for (auto const &kv : f.info())
+        std::cerr << kv.first << ": " << kv.second << "\n";
+    std::ifstream in(argv[2]);
+    if (!in) {
+        std::cerr << "cannot open " << argv[2] << "\n";
+        return 2;
+    }
+    std::string line;
+    std::optional<double> t0;
+    unsigned n_in = 0, n_out = 0, n_err = 0, n_drop = 0;
+    while (std::getline(in, line)) {
+        json r = json::parse(line, nullptr, false);
+        if (r.is_discarded() || !r.is_object() || !r.contains("payload") || !r.contains("topic"))
+            continue;
+        std::string const topic = r["topic"].get<std::string>();
+        json const &msg = r["payload"];
+        auto t = stamp_s(msg);
+        if (t && !t0)
+            t0 = *t;
+        if (topic == "htc" && t && t0) {
+            bool drop = false;
+            for (auto const &d : drops)
+                drop = drop || (*t - *t0 >= d.first && *t - *t0 < d.second);
+            if (drop) {
+                ++n_drop;
+                continue;
+            }
+        }
+        ++n_in;
+        return_type rt = f.load_data(msg, topic);
+        if (rt == return_type::critical) {
+            std::cerr << "critical: " << f.error() << "\n";
+            return 1;
+        }
+        if (rt != return_type::success && rt != return_type::warning) {
+            n_err += rt == return_type::error;
+            continue;
+        }
+        json out;
+        rt = f.process(out);
+        if (rt == return_type::success || rt == return_type::warning) {
+            std::cout << out.dump() << "\n";
+            ++n_out;
+        }
+        n_err += rt == return_type::error;
+    }
+    std::cerr << n_in << " messages in, " << n_out << " frames out, " << n_err << " errors, "
+              << n_drop << " HTC samples dropped\n";
+    return 0;
+}
 } // namespace
 
 int main(int argc, char const *argv[]) {
+    if (argc >= 3 && std::string(argv[1]) == "--replay")
+        return replay(argc, argv);
     using rt = return_type;
     json out;
 
@@ -1181,7 +1336,8 @@ int main(int argc, char const *argv[]) {
     // ---- 12. complementary filter: chain + correction ------------------------
     {
         double const deg = kPi / 180;
-        Parameters const prm{0.088, 0.88, 4096};
+        Parameters prm{0.088, 0.88, 4096};
+        prm.init_samples = 1; // step 5 behaviour: the first HTC sample initialises
         std::int64_t const L0 = 37000, R0 = 34000;
         {
             // standing, first HTC sample at (1, 2, 90 deg): the estimate jumps onto it
@@ -1270,7 +1426,9 @@ int main(int argc, char const *argv[]) {
     // ---- 13. complementary filter in the plugin ------------------------------
     {
         Async_fusionPlugin g;
-        g.set_params(good_params());
+        json p1 = good_params();
+        p1["htc"] = {{"init_samples", 1}};
+        g.set_params(p1);
         g.load_data(drv(msg(0)), "driver");
         g.process(out);
         g.load_data(htcm(msg(0.005), -1.28, 0.78, 1.0), "htc");
@@ -1287,6 +1445,216 @@ int main(int argc, char const *argv[]) {
         g.set_params(p);
         check(g.load_data(drv(msg(0)), "driver") == rt::critical && error_has(g, "fc_p"),
               "config: fc_p = 0 -> critical");
+    }
+
+    // ---- 14. step 6: latency, gate, resync, timeout, initialisation ----------
+    // A simulated walk: circles of 1.5 m radius at 0.3 m/s, driver every 8 ms, exact
+    // gyro every 20 ms, HTC every 0.1 s. Options: the filter's wheel base (to make the
+    // chain drift), HTC delivered late, HTC samples replaced or dropped.
+    {
+        double const deg = kPi / 180;
+        struct Walk {
+            AsyncFusion a;
+            double x = 0, y = 0, th = 0, sl = 0, sr = 0, t = 0;
+            int i = 0;
+            Walk(Parameters const &p) : a(p) {
+                a.onImu(0, 0.2);
+                a.reset(0, 37000, 34000);
+            }
+            // one 8 ms driver step; htc(t, x, y, yaw, deliver) decides what the HTC sends
+            void step(std::function<void(Walk &)> const &htc) {
+                double const v = 0.3, w = 0.2, dt = 0.008, b = 0.88, k = 2 * kPi * 0.088 / 4096;
+                ++i;
+                t = 0.008 * i;
+                x += v * dt * std::cos(th + w * dt / 2);
+                y += v * dt * std::sin(th + w * dt / 2);
+                th += w * dt;
+                sl += (v - w * b / 2) * dt;
+                sr += (v + w * b / 2) * dt;
+                if (i % 5 == 0) // gyro sample at t (20 ms grid: 0.04 s = 5 drivers)
+                    a.onImu(t, 0.2);
+                htc(*this);
+                a.onDriver(t, 37000 + std::llround(sl / k), 34000 + std::llround(sr / k));
+            }
+            double err_pos() const {
+                return std::hypot(a.getPose().x - x, a.getPose().y - y);
+            }
+            double err_yaw() const {
+                return std::fabs(wrap_pi(a.getPose().delta - th));
+            }
+        };
+        Parameters base{0.088, 0.88, 4096};
+        // normal HTC: a sample every 0.1 s at the driver instant (i % 12.5 -> use 25/2)
+        auto normal = [](Walk &w) {
+            if (w.i % 25 == 0 || w.i % 25 == 12)
+                w.a.onHtc(w.t, w.x, w.y, wrap_pi(w.th));
+        };
+
+        {
+            // initialisation: 3 consistent samples; an outlier among them restarts the count
+            Walk w(base);
+            int on_at = 0;
+            for (int n = 0; n < 200 && !on_at; ++n) {
+                w.step([&](Walk &s) {
+                    if (s.i % 25 == 0 || s.i % 25 == 12) {
+                        double const off = (s.i == 25) ? 1.0 : 0.0; // 2nd sample 1 m off
+                        s.a.onHtc(s.t, s.x + off, s.y, wrap_pi(s.th));
+                    }
+                });
+                if (w.a.correctionOn())
+                    on_at = w.i;
+            }
+            // samples at i = 12, 25 (outlier), 37, 50, 62: count restarts at 25 and 37
+            check(on_at == 62, "init: outlier among the first samples -> correction starts at "
+                               "the 3rd consistent one (driver " +
+                                   std::to_string(on_at) + ", expected 62)");
+            check(w.err_pos() < 1e-3, "init: ...and the estimate is on the truth (" +
+                                          std::to_string(w.err_pos() * 1000) + " mm)");
+        }
+        {
+            // latency: each HTC sample is delivered 6 driver steps (48 ms) after its time
+            Parameters p = base;
+            p.init_samples = 1;
+            Walk w(p);
+            std::vector<HtcSample> queue;
+            double worst = 0;
+            for (int n = 0; n < 3750; ++n) { // 30 s
+                w.step([&](Walk &s) {
+                    if (s.i % 25 == 0 || s.i % 25 == 12)
+                        queue.push_back({s.t, s.x, s.y, wrap_pi(s.th)});
+                    if (!queue.empty() && s.t - queue.front().t >= 0.048 - 1e-9) {
+                        s.a.onHtc(queue.front().t, queue.front().x, queue.front().y,
+                                  queue.front().yaw);
+                        queue.erase(queue.begin());
+                    }
+                });
+                if (w.a.correctionOn())
+                    worst = std::max(worst, w.err_pos());
+            }
+            check(worst < 2e-3, "latency: HTC delivered 48 ms late, buffer at t_H -> worst "
+                                "error " + std::to_string(worst * 1000) +
+                                    " mm (a held HTC pose would be 14 mm off)");
+        }
+        {
+            // gate: one sample 0.5 m off, one 20 deg off -> rejected, the pose ignores them
+            Parameters p = base;
+            Walk w(p), ref(p);
+            for (int n = 0; n < 2500; ++n) {
+                w.step([&](Walk &s) {
+                    if (s.i % 25 == 0 || s.i % 25 == 12) {
+                        double const dx = s.i == 1500 ? 0.5 : 0.0, dy = s.i == 2000 ? 20 * deg : 0.0;
+                        s.a.onHtc(s.t, s.x + dx, s.y, wrap_pi(s.th + dy));
+                    }
+                });
+                ref.step(normal);
+            }
+            HtcStatus const &h = w.a.getHtcStatus();
+            check(h.rejected == 2 && h.resyncs == 0, "gate: 2 outliers rejected (" +
+                                                         std::to_string(h.rejected) + ")");
+            // not identical: a rejected sample keeps the previous innovation 50 ms longer
+            double const dpos = std::hypot(w.a.getPose().x - ref.a.getPose().x,
+                                           w.a.getPose().y - ref.a.getPose().y);
+            double const dyaw = std::fabs(w.a.getPose().delta - ref.a.getPose().delta);
+            check(dpos < 1e-4 && dyaw < 0.001 * deg,
+                  "gate: the pose stays within " + std::to_string(dpos * 1000) + " mm / " +
+                      std::to_string(dyaw / deg) + " deg of the run without outliers");
+        }
+        {
+            // resync: the HTC frame moves by 0.5 m for good -> rejected for gate_resync,
+            // then accepted, and the estimate converges to the new frame
+            Parameters p = base;
+            p.fc_p = 0.5; // fast, to see the convergence within the test
+            Walk w(p);
+            for (int n = 0; n < 2500; ++n)
+                w.step([&](Walk &s) {
+                    if (s.i % 25 == 0 || s.i % 25 == 12)
+                        s.a.onHtc(s.t, s.x + (s.i > 1000 ? 0.5 : 0.0), s.y, wrap_pi(s.th));
+                });
+            HtcStatus const &h = w.a.getHtcStatus();
+            double const ex = w.a.getPose().x - (w.x + 0.5);
+            check(h.resyncs == 1 && h.rejected >= 19 && h.rejected <= 21,
+                  "resync: " + std::to_string(h.rejected) + " samples rejected (2 s), then 1 resync");
+            check(std::fabs(ex) < 0.01, "resync: estimate follows the moved HTC frame (" +
+                                             std::to_string(ex * 100) + " cm)");
+        }
+        {
+            // timeout: the chain drifts (b = 0.90 instead of 0.88), the HTC stops for 3 s.
+            // The correction coasts on its drift-rate state z2 instead of freezing.
+            Parameters p = base;
+            p.wheel_base = 0.90;
+            p.fc_delta = 0.2;
+            p.coast_order = 2; // extrapolate the learnt drift (the default 0 holds c)
+            Walk w(p);
+            double c_frozen = 0, chain0 = 0, th0 = 0;
+            bool stale_seen = false;
+            for (int n = 0; n < 7500; ++n) { // 60 s, HTC off from 50 to 53 s
+                w.step([&](Walk &s) {
+                    if ((s.t < 50 || s.t > 53) && (s.i % 25 == 0 || s.i % 25 == 12))
+                        s.a.onHtc(s.t, s.x, s.y, wrap_pi(s.th));
+                });
+                if (std::fabs(w.t - 50) < 0.004) {
+                    c_frozen = w.a.getCorrection().delta;
+                    chain0 = w.a.getChain().delta;
+                    th0 = w.th;
+                }
+                if (w.t > 50.6 && w.t < 52.9)
+                    stale_seen = stale_seen || w.a.getHtcStatus().stale;
+                if (std::fabs(w.t - 52.992) < 0.004) {
+                    double const frozen = std::fabs(wrap_pi(w.a.getChain().delta + c_frozen - w.th));
+                    check(stale_seen, "timeout: stale after htc_timeout without samples");
+                    check(w.err_yaw() < frozen / 5 && frozen > 0.25 * deg,
+                          "timeout: after 3 s without HTC, yaw error " +
+                              std::to_string(w.err_yaw() / deg) + " deg coasting vs " +
+                              std::to_string(frozen / deg) + " deg with c frozen");
+                    (void)chain0;
+                    (void)th0;
+                }
+            }
+            check(!w.a.getHtcStatus().stale, "timeout: HTC back -> not stale");
+        }
+        {
+            // a sample older than the chain history (1 s) cannot be compared: rejected
+            Parameters p = base;
+            p.init_samples = 1;
+            Walk w(p);
+            for (int n = 0; n < 500; ++n)
+                w.step(normal);
+            unsigned const r0 = w.a.getHtcStatus().rejected;
+            w.step([](Walk &s) { s.a.onHtc(s.t - 2.0, s.x, s.y, 0); });
+            check(w.a.getHtcStatus().rejected == r0 + 1, "buffer: sample 2 s old -> rejected");
+        }
+    }
+
+    // ---- 15. step 6 in the plugin --------------------------------------------
+    {
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        g.load_data(drv(msg(0)), "driver");
+        g.process(out);
+        for (int i = 1; i <= 3; ++i) { // 3 consistent samples -> correction on
+            g.load_data(htcm(msg(0.1 * i - 0.004), 1, 2, 0.5), "htc");
+            g.load_data(drv(msg(0.1 * i)), "driver");
+            g.process(out);
+        }
+        check(out["correction"].value("on", false) && out["htc"].value("n_accepted", 0u) == 3,
+              "plugin: 3 consistent HTC samples -> correction on");
+        rt r = rt::success;
+        for (int i = 1; i <= 80; ++i) { // 0.64 s of drivers without HTC
+            g.load_data(drv(msg(0.3 + 0.008 * i)), "driver");
+            r = g.process(out);
+        }
+        check(r == rt::warning && out["htc"].value("stale", false) && error_has(g, "HTC lost"),
+              "plugin: no HTC for > 0.5 s -> warning 'HTC lost', htc.stale = true");
+        json p = good_params();
+        p["htc"] = {{"init_samples", 0}};
+        g.set_params(p);
+        check(g.load_data(drv(msg(0)), "driver") == rt::critical && error_has(g, "init_samples"),
+              "config: htc.init_samples = 0 -> critical");
+        p = good_params();
+        p["htc"] = {{"gate_yaw", 0.2}};
+        g.set_params(p);
+        check(g.info().count("ERROR") == 0 && g.info()["htc gate yaw [rad] / pos [m] + [m/s]"].find("0.2") == 0,
+              "config: htc.gate_yaw override, other htc keys keep their defaults");
     }
 
     // ---- result --------------------------------------------------------------

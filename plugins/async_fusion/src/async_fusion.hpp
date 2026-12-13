@@ -6,6 +6,9 @@
 // Step 3: attitude from encoders + gyro (slides 20-26), position from the
 // encoders with the fused attitude.
 // Step 4: HTC samples parsed, yaw from R, unwrapped and stored.
+// Step 6: robustness of the HTC branch: the chain is buffered so the innovation
+// is taken at the HTC sample time, an outlier gate, a timeout (the correction
+// coasts on its drift-rate state) and an initialisation on consistent samples.
 // Step 5: complementary filter in "chain + correction" form (slides 27-35):
 //   estimate = chain + c,   c = H_LP{ HTC - chain }
 // for delta, x and y. The chain is the encoder-gyro dead reckoning; H_LP is the
@@ -14,6 +17,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <deque>
 
 static constexpr double kPi = 3.14159265358979323846;
 
@@ -29,12 +33,26 @@ struct Parameters {
     double xi_turn = 4.0;       // xi_R turning on the spot (mu = 1): gyro better
     double rho_speed_ref = 0.05; // [m/s] mean wheel speed at which rho = tanh(1) = 0.76
     // HTC
-    double htc_timeout = 0.5; // [s] an HTC sample older than this is lost (step 6), and a
-                              //     sample farther back than this is a time jump, not a duplicate
+    double htc_timeout = 0.25; // [s] no accepted HTC sample for this long (2 missed samples
+                               //     at 10 Hz): coast. Also: a sample farther back than this
+                               //     is a time jump, not a duplicate
     // complementary filter cutoffs (slides 31, 34): below fc the HTC wins, above it
     // the encoder-gyro chain wins
-    double fc_delta = 0.05; // [Hz] attitude
-    double fc_p = 0.05;     // [Hz] position (x and y)
+    double fc_delta = 0.2; // [Hz] attitude (tuned on test_3, step 7)
+    double fc_p = 0.2;     // [Hz] position (x and y)
+    // HTC outlier gate (step 6). A sample is accepted when its innovation d = HTC - chain
+    // differs from the last accepted one by less than
+    //   yaw: gate_yaw + 3 * sigma_gyro * T      position: gate_pos + gate_pos_rate * T
+    // T = time since the last accepted sample: the allowed chain drift grows with it.
+    double sigma_gyro = 0.01;    // [rad/s] gyro uncertainty (the assignment's imu.sigma_gyro)
+    double gate_yaw = 0.15;      // [rad]
+    double gate_pos = 0.15;      // [m]
+    double gate_pos_rate = 0.05; // [m/s]
+    double gate_resync = 2.0;    // [s] rejected for this long -> the next sample is accepted
+    int init_samples = 3;        // consecutive consistent samples before the first correction
+    int coast_order = 0;         // HTC lost: 0 hold c, 1 extrapolate with z2, 2 with z2 and z3.
+                                 // 0 by default: on test_3 z2 learns the slow HTC wander, and
+                                 // extrapolating it for 5 s is 4x worse than holding c
 };
 
 // Low-pass branch of the 3rd-order Butterworth complementary pair, in state variables.
@@ -52,6 +70,19 @@ struct Parameters {
 // steady-state error, i.e. the chain drift is rejected up to 1/s^3.
 struct LowPass3 {
     double c = 0, z2 = 0, z3 = 0;
+
+    // HTC lost: e = d - c = 0, the integrators keep their state and c extrapolates the
+    // drift the filter has learnt (exact solution of the equations with e = 0)
+    void coast(double dt, int order = 2) {
+        if (!(dt > 0) || order <= 0)
+            return;
+        if (order == 1) {
+            c += z2 * dt;
+            return;
+        }
+        c += z2 * dt + z3 * dt * dt / 2;
+        z2 += z3 * dt;
+    }
 
     void init(double d) {
         c = d;
@@ -105,7 +136,17 @@ inline bool yaw_from_rotation(double r00, double r10, double &yaw) {
     return true;
 }
 
-// Last accepted HTC sample (Htracker = wheel midpoint, arena frame).
+// What happened to the HTC samples: for the output and for debugging.
+struct HtcStatus {
+    bool stale = false;      // no accepted sample for more than htc_timeout: coasting
+    double age = 0;          // [s] driver time - time of the last accepted sample
+    bool last_accepted = false;
+    unsigned accepted = 0;   // totals since the last reset
+    unsigned rejected = 0;   // by the gate (or older than the chain buffer)
+    unsigned resyncs = 0;    // accepted although outside the gate, after gate_resync
+};
+
+// Last received HTC sample (Htracker = wheel midpoint, arena frame).
 struct HtcSample {
     double t = 0;   // [s] since midnight
     double x = 0;   // [m]
@@ -144,6 +185,11 @@ public:
         _htc_new = false;
         _lp_delta = _lp_x = _lp_y = LowPass3{};
         _inn = Pose{};
+        _buf.clear();
+        _buf.push_back({time, 0, 0, 0}); // the chain starts here
+        _cand_n = 0;
+        _have_acc = false;
+        _hs = HtcStatus{};
         _last_l_counter = l_counter;
         _last_r_counter = r_counter;
         _t = time;
@@ -260,31 +306,32 @@ public:
         _chain.y += std::sin(heading_mid) * _d_s;
         _chain.delta += st.d_delta_EG;
 
+        // the chain at this instant, for the HTC samples that arrive later
+        _buf.push_back({time, _chain.x, _chain.y, _chain.delta});
+        while (_buf.size() > 2 && _buf.front().t < time - kBufferSpan)
+            _buf.pop_front();
+
         // 6. correction c = H_LP{HTC - chain} (slides 29-35)
         //    A new HTC sample sets the innovation d = HTC - chain, then held until the
         //    next sample: what is held is the slowly varying offset, not the HTC pose,
         //    so the estimate keeps moving with the chain between HTC samples.
-        //    The first sample initialises c = d (the estimate jumps onto the HTC).
         bool just_initialised = false;
         if (_htc_new) {
             _htc_new = false;
-            // yaw innovation taken within +-pi of the current correction: robust to
-            // the 2*pi*k between the unwrapped HTC yaw and a chain that restarted at 0
-            _inn.delta = _lp_delta.c + wrap_pi(_htc.yaw - _chain.delta - _lp_delta.c);
-            _inn.x = _htc.x - _chain.x;
-            _inn.y = _htc.y - _chain.y;
-            if (!_corr_on) {
-                _lp_delta.init(_inn.delta);
-                _lp_x.init(_inn.x);
-                _lp_y.init(_inn.y);
-                _corr_on = true;
-                just_initialised = true;
-            }
+            just_initialised = take_htc_sample();
         }
+        _hs.age = _have_acc ? time - _t_acc : 0;
+        _hs.stale = _corr_on && _hs.age > _param.htc_timeout;
         if (_corr_on && !just_initialised) {
-            _lp_delta.step(_inn.delta, dt, 2 * kPi * _param.fc_delta);
-            _lp_x.step(_inn.x, dt, 2 * kPi * _param.fc_p);
-            _lp_y.step(_inn.y, dt, 2 * kPi * _param.fc_p);
+            if (_hs.stale) { // HTC lost: coast, d - c = 0
+                _lp_delta.coast(dt, _param.coast_order);
+                _lp_x.coast(dt, _param.coast_order);
+                _lp_y.coast(dt, _param.coast_order);
+            } else {
+                _lp_delta.step(_inn.delta, dt, 2 * kPi * _param.fc_delta);
+                _lp_x.step(_inn.x, dt, 2 * kPi * _param.fc_p);
+                _lp_y.step(_inn.y, dt, 2 * kPi * _param.fc_p);
+            }
         }
 
         // 7. estimate = chain + correction (= chain until the first HTC sample)
@@ -321,6 +368,9 @@ public:
     const Pose &getInnovation() const {
         return _inn;
     }
+    const HtcStatus &getHtcStatus() const {
+        return _hs;
+    }
     bool correctionOn() const {
         return _corr_on;
     }
@@ -344,7 +394,96 @@ public:
     }
 
 private:
-    static constexpr double kEps = 1e-9; // [m] avoids 0/0 in mu when standing
+    static constexpr double kEps = 1e-9;       // [m] avoids 0/0 in mu when standing
+    static constexpr double kBufferSpan = 1.0; // [s] chain history kept for late HTC samples
+
+    struct ChainSample {
+        double t, x, y, delta;
+    };
+
+    // Chain at time t, linearly interpolated in the buffer (the HTC sample is
+    // timestamped at its own instant, the chain only at driver instants). A t after
+    // the last driver gets the last chain (at most one driver step, ~8 ms, too early).
+    // false if t is older than the buffer.
+    bool chain_at(double t, ChainSample &out) const {
+        if (_buf.empty() || t < _buf.front().t)
+            return false;
+        if (t >= _buf.back().t) {
+            out = _buf.back();
+            return true;
+        }
+        for (std::size_t i = _buf.size() - 1; i > 0; --i) {
+            ChainSample const &a = _buf[i - 1], &b = _buf[i];
+            if (t >= a.t) {
+                double const u = (t - a.t) / (b.t - a.t);
+                out = {t, a.x + u * (b.x - a.x), a.y + u * (b.y - a.y),
+                       a.delta + u * (b.delta - a.delta)};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A new HTC sample: innovation at its own time, gate, initialisation.
+    // Returns true if it initialised the correction (no filter step this time).
+    bool take_htc_sample() {
+        ChainSample ch;
+        if (!chain_at(_htc.t, ch)) {
+            ++_hs.rejected; // older than the chain history: cannot be compared
+            _hs.last_accepted = false;
+            return false;
+        }
+        // yaw innovation taken within +-pi of a reference: robust to the 2*pi*k between
+        // the unwrapped HTC yaw and a chain that restarted at 0
+        double const ref = _corr_on ? _lp_delta.c : (_cand_n > 0 ? _inn.delta : 0.0);
+        Pose d;
+        d.delta = ref + wrap_pi(_htc.yaw - ch.delta - ref);
+        d.x = _htc.x - ch.x;
+        d.y = _htc.y - ch.y;
+
+        // gate against the last accepted (or candidate) innovation
+        bool const have_ref = _corr_on || _cand_n > 0;
+        double const T = _have_acc ? _htc.t - _t_acc : 0;
+        bool inside = true;
+        if (have_ref && T >= 0) {
+            double const lim_yaw = _param.gate_yaw + 3 * _param.sigma_gyro * T;
+            double const lim_pos = _param.gate_pos + _param.gate_pos_rate * T;
+            inside = std::fabs(d.delta - _inn.delta) <= lim_yaw &&
+                     std::hypot(d.x - _inn.x, d.y - _inn.y) <= lim_pos;
+        }
+
+        if (!_corr_on) {
+            // initialisation: wait for init_samples consecutive consistent samples, so
+            // that the estimate does not jump onto an outlier
+            _cand_n = inside ? _cand_n + 1 : 1;
+            accept(d);
+            if (_cand_n < _param.init_samples)
+                return false;
+            _lp_delta.init(d.delta);
+            _lp_x.init(d.x);
+            _lp_y.init(d.y);
+            _corr_on = true;
+            return true;
+        }
+        if (!inside) {
+            if (T <= _param.gate_resync) {
+                ++_hs.rejected;
+                _hs.last_accepted = false;
+                return false;
+            }
+            ++_hs.resyncs; // rejected for too long: the chain is more likely wrong
+        }
+        accept(d);
+        return false;
+    }
+
+    void accept(Pose const &d) {
+        _inn = d;
+        _t_acc = _htc.t;
+        _have_acc = true;
+        ++_hs.accepted;
+        _hs.last_accepted = true;
+    }
 
     // first sample, or after a gap / time jump: the integral starts again from 0,
     // so the next driver step cannot use the gyro (no reference)
@@ -421,4 +560,11 @@ private:
     LowPass3 _lp_delta, _lp_x, _lp_y;
     Pose _inn;
     bool _corr_on = false;
+
+    // step 6: chain history, accepted samples, initialisation candidates
+    std::deque<ChainSample> _buf;
+    double _t_acc = 0;  // time of the last accepted HTC sample
+    bool _have_acc = false;
+    int _cand_n = 0;    // consecutive consistent samples before the correction starts
+    HtcStatus _hs;
 };
