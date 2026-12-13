@@ -4,7 +4,9 @@
 // (async_fusion.cpp) parses the messages and calls onImu / onDriver.
 //
 // Step 3: attitude from encoders + gyro (slides 20-26), position from the
-// encoders with the fused attitude. The HTC correction comes in step 5.
+// encoders with the fused attitude.
+// Step 4: HTC samples parsed, yaw from R, unwrapped and stored; the HTC
+// correction comes in step 5.
 
 #include <cmath>
 #include <cstdint>
@@ -22,12 +24,39 @@ struct Parameters {
     double xi_straight = 0.25;  // xi_R on a straight path (mu = 0): encoders better
     double xi_turn = 4.0;       // xi_R turning on the spot (mu = 1): gyro better
     double rho_speed_ref = 0.05; // [m/s] mean wheel speed at which rho = tanh(1) = 0.76
+    // HTC
+    double htc_timeout = 0.5; // [s] an HTC sample older than this is lost (step 6), and a
+                              //     sample farther back than this is a time jump, not a duplicate
 };
 
 struct Pose {
     double x = 0;     // [m]
     double y = 0;     // [m]
     double delta = 0; // [rad] heading, counter-clockwise positive, NOT wrapped
+};
+
+// angle wrapped to (-pi, pi]
+inline double wrap_pi(double a) {
+    return std::atan2(std::sin(a), std::cos(a));
+}
+
+// Yaw [rad] of a rotation matrix: heading of its x axis projected on the floor,
+// atan2(R10, R00). It is the exact yaw of any R = Rz(yaw) Ry(pitch) Rx(roll), so a
+// tilted tracker does not bias it. Returns false (yaw untouched) when the x axis is
+// almost vertical (|projection| < 0.5, tilt > 60 deg): the heading is undefined.
+inline bool yaw_from_rotation(double r00, double r10, double &yaw) {
+    if (!std::isfinite(r00) || !std::isfinite(r10) || std::hypot(r00, r10) < 0.5)
+        return false;
+    yaw = std::atan2(r10, r00);
+    return true;
+}
+
+// Last accepted HTC sample (Htracker = wheel midpoint, arena frame).
+struct HtcSample {
+    double t = 0;   // [s] since midnight
+    double x = 0;   // [m]
+    double y = 0;   // [m]
+    double yaw = 0; // [rad] UNWRAPPED: continuous across +-pi
 };
 
 // What one driver step did to the attitude: for the output and for debugging.
@@ -90,6 +119,36 @@ public:
         _g_t = t;
         _g_omega = omega;
         return true;
+    }
+
+    // HTC sample at time t [s]: Htracker position [m] and yaw [rad] in (-pi, pi].
+    // The yaw is unwrapped: each sample adds the wrapped difference from the previous
+    // raw yaw, so it stays continuous across +-pi (the walker turns < pi between two
+    // samples: 0.1 s apart, |omega| < 1 rad/s on the bag).
+    // Step 4 only stores it; the correction uses it from step 5.
+    // Returns false if the sample is rejected (duplicate or slightly out of order).
+    bool onHtc(const double t, const double x, const double y, const double yaw) {
+        if (_have_htc) {
+            double const h = t - _htc.t;
+            if (h <= 0 && h >= -_param.htc_timeout)
+                return false; // duplicate or out of order
+            _htc.yaw += wrap_pi(yaw - _htc_raw_yaw);
+        } else {
+            _htc.yaw = yaw;
+            _have_htc = true;
+        }
+        _htc_raw_yaw = yaw;
+        _htc.t = t;
+        _htc.x = x;
+        _htc.y = y;
+        return true;
+    }
+
+    bool hasHtc() const {
+        return _have_htc;
+    }
+    const HtcSample &getHtc() const {
+        return _htc;
     }
 
     // Driver step at time t [s] with cumulative encoder counts.
@@ -235,4 +294,10 @@ private:
     // gyro integral at the last driver instant: the reference of the next step
     double _g_ref = 0, _g_ref_t = 0;
     bool _g_ref_ok = false;
+
+    // HTC: last accepted sample (yaw unwrapped) and its raw yaw, for the next unwrap.
+    // Not cleared by reset(): the arena frame does not move when the pose restarts.
+    bool _have_htc = false;
+    HtcSample _htc;
+    double _htc_raw_yaw = 0;
 };

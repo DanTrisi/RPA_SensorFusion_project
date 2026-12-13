@@ -110,6 +110,34 @@ static std::optional<std::int64_t> encoder_ticks(json const &msg, char const *ke
     return it2->get<std::int64_t>();
 }
 
+// Htracker pose of an htc message: planar position [m] and the two entries of
+// pose.R that give the yaw. nullopt if anything is missing or not numeric. Never throws.
+struct HtcPose {
+    double x, y, r00, r10;
+};
+static std::optional<HtcPose> htc_pose(json const &msg) {
+    auto tr = msg.find("Htracker"); // the wheel midpoint, NOT Htracker_raw (the tracker)
+    if (tr == msg.end() || !tr->is_object())
+        return std::nullopt;
+    auto pose = tr->find("pose");
+    if (pose == tr->end() || !pose->is_object())
+        return std::nullopt;
+    auto pos = pose->find("position");
+    auto R = pose->find("R");
+    if (pos == pose->end() || !pos->is_array() || pos->size() < 2 || R == pose->end() ||
+        !R->is_array() || R->size() != 3)
+        return std::nullopt;
+    json const &row0 = (*R)[0], &row1 = (*R)[1];
+    if (!row0.is_array() || !row1.is_array() || row0.size() != 3 || row1.size() != 3)
+        return std::nullopt;
+    json const *v[4] = {&(*pos)[0], &(*pos)[1], &row0[0], &row1[0]};
+    for (json const *e : v)
+        if (!e->is_number() || !std::isfinite(e->get<double>()))
+            return std::nullopt;
+    return HtcPose{v[0]->get<double>(), v[1]->get<double>(), v[2]->get<double>(),
+                   v[3]->get<double>()};
+}
+
 // shortest readable text of a double, e.g. 0.088 -> "0.088"
 static std::string fmt(double v) {
     std::ostringstream os;
@@ -155,6 +183,20 @@ public:
                 return return_type::error;
             }
             if (topic == "htc") {
+                auto hp = htc_pose(input);
+                if (!hp) {
+                    _error = "htc message without a numeric Htracker.pose.position / R";
+                    return return_type::error;
+                }
+                double yaw = 0; // NOT pose.attitude[2]: on the bag it differs by up to pi
+                if (!yaw_from_rotation(hp->r00, hp->r10, yaw)) {
+                    _error = "htc: tracker x axis almost vertical, yaw undefined: sample ignored";
+                    return return_type::error;
+                }
+                if (!_fusion.onHtc(*t, hp->x, hp->y, yaw)) {
+                    _error = "non-increasing htc timestamp: sample ignored";
+                    return return_type::error;
+                }
                 ++_n_htc;
                 return return_type::retry; // only the driver should call the process()
             }
@@ -247,7 +289,14 @@ public:
                                {"xi", a.xi},
                                {"w_gyro", a.w_gyro},
                                {"gyro_ok", a.gyro_ok}};
-            out["t"] = _t_in;      // [s] since midnight, of this driver message
+            if (_fusion.hasHtc()) { // last HTC sample, arena frame (not used by the pose yet)
+                HtcSample const &h = _fusion.getHtc();
+                double age = _t_in - h.t; // [s] > 0: the sample is older than this driver
+                if (age < -43200)
+                    age += 86400; // midnight
+                out["htc"] = {{"x", h.x}, {"y", h.y}, {"yaw", h.yaw}, {"age", age}};
+            }
+            out["t"] = _t_in;     // [s] since midnight, of this driver message
             out["dt"] = dt;        // [s] since the previous driver message
             out["n_imu"] = _n_imu; // IMU messages received since the previous driver
             out["n_htc"] = _n_htc; // HTC messages since the previous driver
@@ -449,6 +498,17 @@ json imu(json m, double gyro = 0.0) {
     m["gyro"] = gyro;
     return m;
 }
+// htc message: m plus Htracker at (x, y) with R = Rz(yaw) * Ry(pitch), as the tracker
+// sends it (attitude[2] deliberately wrong, so a test fails if it is ever used)
+json htcm(json m, double x = 0, double y = 0, double yaw = 0, double pitch = 0) {
+    double const cz = std::cos(yaw), sz = std::sin(yaw), cy = std::cos(pitch), sy = std::sin(pitch);
+    json R = {{cz * cy, -sz, cz * sy}, {sz * cy, cz, sz * sy}, {-sy, 0, cy}};
+    json pose = {{"R", R}, {"position", {x, y, -0.45}}, {"attitude", {0, pitch, yaw + kPi}}};
+    m["Htracker"] = {{"pose", pose}};
+    m["Htracker_raw"] = {{"pose", pose}}; // not used: same here, offset on the walker
+    m["n_lighthouses"] = 4;
+    return m;
+}
 
 // valid configuration, as in mads.ini [async_fusion]
 json good_params() {
@@ -543,12 +603,12 @@ int main(int argc, char const *argv[]) {
     Async_fusionPlugin f;
     f.set_params(good_params());
     check(f.load_data(imu(msg(0)), "calibrated_imu") == rt::retry, "seq: imu -> retry");
-    check(f.load_data(msg(0), "htc") == rt::retry, "seq: htc -> retry");
+    check(f.load_data(htcm(msg(0)), "htc") == rt::retry, "seq: htc -> retry");
     check(f.load_data(drv(msg(0)), "driver") == rt::success, "seq: first driver load_data -> success");
     check(f.process(out) == rt::retry, "seq: first driver process -> retry (no dt yet)");
     f.load_data(imu(msg(0.002)), "calibrated_imu");
     f.load_data(imu(msg(0.004)), "calibrated_imu");
-    f.load_data(msg(0.005), "htc");
+    f.load_data(htcm(msg(0.005)), "htc");
     check(f.load_data(drv(msg(0.008)), "driver") == rt::success,
           "seq: second driver load_data -> success");
     check(f.process(out) == rt::success, "seq: second driver process -> success");
@@ -949,6 +1009,94 @@ int main(int argc, char const *argv[]) {
         g.set_params(p);
         check(g.info()["imu.bias [rad/s]"] == "0.0004" && g.info()["imu.sigma_gyro [rad/s]"] == "0.01",
               "config: imu.bias override kept next to imu.sigma_gyro (merge_patch)");
+    }
+
+    // ---- 9. HTC: yaw from R and unwrap (pure math) ---------------------------
+    {
+        double const deg = kPi / 180;
+        double yaw = 0;
+        check(yaw_from_rotation(std::cos(30 * deg), std::sin(30 * deg), yaw) &&
+                  close_to(yaw, 30 * deg, 1e-15),
+              "htc yaw: R = Rz(30 deg) -> 30 deg");
+        // R = Rz(30) Ry(20): R00 = cos30 cos20, R10 = sin30 cos20 -> still 30 deg
+        check(yaw_from_rotation(std::cos(30 * deg) * std::cos(20 * deg),
+                                std::sin(30 * deg) * std::cos(20 * deg), yaw) &&
+                  close_to(yaw, 30 * deg, 1e-15),
+              "htc yaw: tracker pitched 20 deg -> yaw still 30 deg");
+        yaw = 1.0;
+        check(!yaw_from_rotation(0.1, 0.2, yaw) && yaw == 1.0,
+              "htc yaw: x axis almost vertical -> rejected, yaw untouched");
+        check(!yaw_from_rotation(std::nan(""), 0.5, yaw), "htc yaw: NaN -> rejected");
+
+        Parameters const prm{0.088, 0.88, 4096};
+        AsyncFusion a(prm);
+        check(!a.hasHtc(), "htc unwrap: no sample yet");
+        a.onHtc(0.0, 1, 2, 170 * deg);
+        a.onHtc(0.1, 1, 2, -170 * deg); // +20 deg across +pi
+        check(close_to(a.getHtc().yaw, 190 * deg, 1e-12), "htc unwrap: 170 -> -170 deg = 190 deg");
+        a.onHtc(0.2, 1, 2, -150 * deg);
+        check(close_to(a.getHtc().yaw, 210 * deg, 1e-12), "htc unwrap: -150 deg = 210 deg");
+        for (int i = 3; i <= 40; ++i) // 38 more turns of +20 deg: 3 full turns more
+            a.onHtc(0.1 * i, 1, 2, wrap_pi((170 + 20 * i) * deg));
+        check(close_to(a.getHtc().yaw, (170 + 20 * 40) * deg, 1e-9),
+              "htc unwrap: 2.7 turns counter-clockwise -> " + std::to_string(970) + " deg");
+        for (int i = 41; i <= 120; ++i) // back clockwise, -20 deg per sample
+            a.onHtc(0.1 * i, 1, 2, wrap_pi((170 + 20 * 40 - 20 * (i - 40)) * deg));
+        check(close_to(a.getHtc().yaw, (170 - 20 * 40) * deg, 1e-9),
+              "htc unwrap: back clockwise past -pi -> -630 deg");
+        check(a.getHtc().x == 1 && a.getHtc().y == 2 && close_to(a.getHtc().t, 12.0, 1e-12),
+              "htc: position and time of the last sample");
+
+        check(!a.onHtc(12.0, 0, 0, 0) && !a.onHtc(11.9, 0, 0, 0) && a.getHtc().x == 1,
+              "htc time: duplicate and 0.1 s in the past rejected");
+        check(a.onHtc(-50, 5, 6, 0.1), "htc time: 50 s back (bag restarted) -> accepted");
+        check(a.getHtc().x == 5 && a.getHtc().t == -50, "htc time: ...and it is the new sample");
+
+        a.reset(0, 37000, 34000);
+        check(a.hasHtc() && a.getHtc().x == 5, "htc: reset() of the pose keeps the HTC sample");
+    }
+
+    // ---- 10. htc messages in the plugin -------------------------------------
+    {
+        double const deg = kPi / 180;
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        g.load_data(drv(msg(0)), "driver");
+        g.process(out); // reference
+        g.load_data(drv(msg(0.008)), "driver");
+        check(g.process(out) == rt::success && !out.contains("htc"),
+              "htc msg: no HTC yet -> no 'htc' in the output");
+
+        check(g.load_data(msg(0.010), "htc") == rt::error && error_has(g, "Htracker"),
+              "htc msg: without Htracker -> error");
+        json m = htcm(msg(0.010));
+        m["Htracker"]["pose"]["R"] = {{1, 0}, {0, 1}};
+        check(g.load_data(m, "htc") == rt::error, "htc msg: R is 2x2 -> error");
+        m = htcm(msg(0.010));
+        m["Htracker"]["pose"]["R"][1][0] = "0.5";
+        check(g.load_data(m, "htc") == rt::error, "htc msg: R entry is a string -> error");
+        m = htcm(msg(0.010));
+        m["Htracker"]["pose"].erase("position");
+        check(g.load_data(m, "htc") == rt::error, "htc msg: no position -> error");
+        check(g.load_data(htcm(msg(0.010), 0, 0, 0, 80 * deg), "htc") == rt::error &&
+                  error_has(g, "vertical"),
+              "htc msg: tracker pitched 80 deg -> error, yaw undefined");
+
+        check(g.load_data(htcm(msg(0.010), -1.28, 0.78, 179 * deg, 10 * deg), "htc") == rt::retry,
+              "htc msg: valid (pitched 10 deg) -> retry");
+        check(g.load_data(htcm(msg(0.010), -1.28, 0.78, 179 * deg), "htc") == rt::error,
+              "htc msg: duplicate timestamp -> error");
+        g.load_data(htcm(msg(0.110), -1.27, 0.79, -179 * deg), "htc");
+        g.load_data(drv(msg(0.120)), "driver");
+        check(g.process(out) == rt::success && out.contains("htc") &&
+                  out["n_htc"].get<unsigned>() == 2,
+              "htc msg: driver output has 'htc', n_htc = 2 valid samples");
+        check(close_to(out["htc"].value("x", 0.0), -1.27, 1e-12) &&
+                  close_to(out["htc"].value("y", 0.0), 0.79, 1e-12) &&
+                  close_to(out["htc"].value("yaw", 0.0), 181 * deg, 1e-12),
+              "htc msg: x, y of the last sample, yaw unwrapped to 181 deg (not attitude[2])");
+        check(close_to(out["htc"].value("age", -1.0), 0.010, 1e-9),
+              "htc msg: age = driver time - htc time = 0.010 s");
     }
 
     // ---- result --------------------------------------------------------------

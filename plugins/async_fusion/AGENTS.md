@@ -20,8 +20,9 @@ and one publish on `ego_state_1`; IMU and HTC messages only update internal
 state (`load_data` returns `retry`). Time comes from `timestamp.$date` of each
 message, never from the arrival time or `timecode`.
 
-Status: step 3 of 7 — attitude from encoders + gyro (slides 20-26), position from
-the encoders with that attitude; no HTC yet. The math is in
+Status: step 4 of 7 — attitude from encoders + gyro (slides 20-26), position from
+the encoders with that attitude. HTC samples are parsed (yaw from `Htracker.pose.R`,
+unwrapped) and published for comparison, but do not correct the pose yet (step 5). The math is in
 [`src/async_fusion.hpp`](src/async_fusion.hpp) (class `AsyncFusion`, no MADS, no JSON);
 `src/async_fusion.cpp` is the shell: parsing, timing checks, output.
 
@@ -62,7 +63,9 @@ Also set in `[async_fusion]`: `sub_topic = ["driver", "calibrated_imu", "htc"]`,
 Topic: `ego_state_1`, one frame per valid `driver` message. No frame (and the
 pose restarts from 0) on the first driver, after a time jump (|dt| > 1 s) and
 after an encoder jump (> 1024 ticks in one step); the last two also emit an
-`error` on `agent_event`. The pose is in the odometry frame: it starts at
+`error` on `agent_event`. An `htc` or `calibrated_imu` message that is malformed,
+duplicated or out of order (or an HTC sample whose x axis is within 30° of vertical)
+is ignored with an `error` event. The pose is in the odometry frame: it starts at
 (0, 0, 0) and is not yet aligned with the HTC arena frame.
 
 | Field | Type | Unit | Meaning |
@@ -74,6 +77,9 @@ after an encoder jump (> 1024 ticks in one step); the last two also emit an
 | `attitude.d_delta_E`, `.d_delta_G`, `.d_delta_EG` | number | rad | encoder, gyro (bias removed, 0 without gyro) and fused heading change of the last step; `pose.yaw` integrates `d_delta_EG` |
 | `attitude.mu`, `.rho`, `.xi`, `.w_gyro` | number | — | maneuver index, motion index, ξ_R and gyro weight ξ²/(1+ξ²) of the last step |
 | `attitude.gyro_ok` | bool | — | a valid gyro increment was used in the last step |
+| `htc.x`, `htc.y` | number | m | last accepted HTC sample, `Htracker` (wheel midpoint), arena frame. Absent until the first sample |
+| `htc.yaw` | number | rad | its yaw atan2(R10, R00), **unwrapped** (continuous across ±π); never `attitude[2]` |
+| `htc.age` | number | s | this driver's time minus the HTC sample's time (0–0.1 s on the bag) |
 | `t` | number | s | time of this driver message, seconds since local midnight |
 | `dt` | number | s | time since the previous driver message (midnight wrap handled) |
 | `n_imu` | integer | — | valid IMU messages received since the previous driver |
