@@ -277,7 +277,13 @@ public:
             _fusion.onDriver(_t_in, _l_count, _r_count);
             Pose const &p = _fusion.getPose();
 
+            // fused pose: arena frame once the first HTC sample arrived, odometry frame before
             out["pose"] = {{"x", p.x}, {"y", p.y}, {"yaw", p.delta}}; // [m], [m], [rad] unwrapped
+            Pose const &ch = _fusion.getChain();
+            Pose const cr = _fusion.getCorrection();
+            out["chain"] = {{"x", ch.x}, {"y", ch.y}, {"yaw", ch.delta}};      // encoder-gyro
+            out["correction"] = {{"on", _fusion.correctionOn()},             // pose = chain + c
+                                 {"x", cr.x}, {"y", cr.y}, {"yaw", cr.delta}};
             out["odom"] = {{"ds", _fusion.getDS()},                      // last step [m]
                            {"d_delta", _fusion.getDDelta()}};            // last step, encoders [rad]
             AttitudeStep const &a = _fusion.getStep(); // encoder-gyro fusion of this step
@@ -336,6 +342,8 @@ public:
             _params["xi_straight"] = def.xi_straight;
             _params["xi_turn"] = def.xi_turn;
             _params["rho_speed_ref"] = def.rho_speed_ref;
+            _params["fc_delta"] = def.fc_delta;
+            _params["fc_p"] = def.fc_p;
 
             _params.merge_patch(params);
 
@@ -378,12 +386,20 @@ public:
             auto vr = positive(_params, "rho_speed_ref");
             if (!vr)
                 add("rho_speed_ref");
+            auto fd = positive(_params, "fc_delta");
+            if (!fd)
+                add("fc_delta");
+            auto fp = positive(_params, "fc_p");
+            if (!fp)
+                add("fc_p");
 
             if (bad.empty()) {
                 _sigma_gyro = *s;
                 _configured = true;
                 _config_error.clear();
                 _fusion_parameters = Parameters{*r, *w, *t, *bias, *max_age, *xs, *xt, *vr};
+                _fusion_parameters.fc_delta = *fd;
+                _fusion_parameters.fc_p = *fp;
                 _fusion = AsyncFusion(_fusion_parameters);
             } else {
                 _configured = false;
@@ -419,6 +435,8 @@ public:
             {"xi_straight / xi_turn", fmt(_fusion_parameters.xi_straight) + " / " +
                                           fmt(_fusion_parameters.xi_turn)},
             {"rho_speed_ref [m/s]", fmt(_fusion_parameters.rho_speed_ref)},
+            {"fc_delta / fc_p [Hz]",
+             fmt(_fusion_parameters.fc_delta) + " / " + fmt(_fusion_parameters.fc_p)},
             {"time base", "timestamp.$date (s since midnight)"},
         };
     }
@@ -1097,6 +1115,178 @@ int main(int argc, char const *argv[]) {
               "htc msg: x, y of the last sample, yaw unwrapped to 181 deg (not attitude[2])");
         check(close_to(out["htc"].value("age", -1.0), 0.010, 1e-9),
               "htc msg: age = driver time - htc time = 0.010 s");
+    }
+
+    // ---- 11. LowPass3: the 3rd-order low-pass in state variables -------------
+    {
+        double const wc = 2 * kPi * 0.05; // fc = 0.05 Hz
+        auto run = [&](auto d_of_t, double t_end, double dt) {
+            LowPass3 lp;
+            long const n = std::lround(t_end / dt); // count steps: summing dt drifts
+            for (long i = 0; i < n; ++i)
+                lp.step(d_of_t(i * dt), dt, wc); // d held over the step, as in the filter
+            return lp;
+        };
+        {
+            LowPass3 lp;
+            double peak = 0;
+            for (int i = 0; i < 7500; ++i) { // 60 s
+                lp.step(1.0, 0.008, wc);
+                peak = std::max(peak, lp.c);
+            }
+            check(close_to(lp.c, 1.0, 1e-3), "lp3: step -> c -> 1 (DC gain 1), c = " +
+                                                 std::to_string(lp.c) + ", peak " +
+                                                 std::to_string(peak));
+        }
+        {
+            LowPass3 r = run([](double t) { return 0.01 * t; }, 120, 0.008);
+            LowPass3 q = run([](double t) { return 0.001 * t * t; }, 120, 0.008);
+            // with d held over each 8 ms step the input lags by dt/2 on average
+            check(close_to(r.c, 0.01 * (120 - 0.004), 1e-5),
+                  "lp3: ramp followed with no steady-state error (chain drift rejected)");
+            check(std::fabs(q.c - 0.001 * 120 * 120) < 0.01,
+                  "lp3: parabola followed too (three integrators)");
+        }
+        {
+            // sinusoid at fc: |H_LP(j wc)| = |-1 + 2j| / |-1 + j| = sqrt(5/2) = 1.58 (+4 dB)
+            LowPass3 lp;
+            double amp = 0;
+            double const T = 1 / 0.05;
+            for (int i = 0; i * 0.008 < 10 * T; ++i) {
+                double const t = i * 0.008;
+                lp.step(std::sin(wc * t), 0.008, wc);
+                if (t > 7 * T)
+                    amp = std::max(amp, std::fabs(lp.c));
+            }
+            check(close_to(amp, std::sqrt(2.5), 0.01),
+                  "lp3: gain at fc = " + std::to_string(amp) + " (theory 1.581, +4 dB peaking)");
+        }
+        {
+            // the real dt: alternating 6/10 ms steps give the same filter as 8 ms
+            LowPass3 a, b;
+            for (int i = 0; i < 2500; ++i) {
+                double const d = i < 1250 ? 1.0 : -0.5;
+                a.step(d, 0.008, wc);
+                a.step(d, 0.008, wc);
+                b.step(d, 0.006, wc);
+                b.step(d, 0.010, wc);
+            }
+            check(close_to(a.c, b.c, 1e-9), "lp3: 6+10 ms steps = 8+8 ms steps (dt-exact)");
+            LowPass3 c;
+            c.step(1.0, 0.9, wc); // a long step is split in sub-steps, no blow-up
+            check(c.c > 0 && c.c < 1, "lp3: one 0.9 s step is stable");
+        }
+    }
+
+    // ---- 12. complementary filter: chain + correction ------------------------
+    {
+        double const deg = kPi / 180;
+        Parameters const prm{0.088, 0.88, 4096};
+        std::int64_t const L0 = 37000, R0 = 34000;
+        {
+            // standing, first HTC sample at (1, 2, 90 deg): the estimate jumps onto it
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onDriver(0.008, L0, R0);
+            check(!a.correctionOn() && a.getPose().x == 0, "cf: before HTC, pose = chain (odometry)");
+            a.onHtc(0.010, 1, 2, 90 * deg);
+            a.onDriver(0.016, L0, R0);
+            Pose const &p = a.getPose();
+            check(a.correctionOn() && close_to(p.x, 1, 1e-12) && close_to(p.y, 2, 1e-12) &&
+                      close_to(p.delta, 90 * deg, 1e-12),
+                  "cf: first HTC sample -> c = d, pose = HTC (1, 2, 90 deg)");
+            // drive 1 m straight on the encoders: the chain heading is 0, but the position
+            // is integrated with the corrected heading 90 deg -> the walker goes along +y
+            std::int64_t const n = static_cast<std::int64_t>(1.0 / (2 * kPi * 0.088 / 4096));
+            a.onDriver(0.024, L0 + n, R0 + n);
+            check(close_to(a.getPose().x, 1, 1e-3) && close_to(a.getPose().y, 3, 1e-3),
+                  "cf: 1 m forward after init -> (1, 3): the chain moves in the arena frame");
+            check(close_to(a.getChain().delta, 0, 1e-12), "cf: ...while the chain yaw stays 0");
+        }
+        {
+            // 2*pi*k: chain at 0, unwrapped HTC yaw = 190 + 360 deg -> the correction takes
+            // the innovation within +-pi, the estimate is the same angle
+            AsyncFusion a(prm);
+            a.onHtc(0.0, 0, 0, 170 * deg);
+            for (int i = 1; i <= 19; ++i) // +360 deg in 20 deg steps, then to 190 deg
+                a.onHtc(0.1 * i, 0, 0, wrap_pi((170 + 20 * i) * deg));
+            a.reset(1.9, L0, R0);
+            a.onHtc(2.0, 0, 0, wrap_pi(570 * deg)); // unwrapped: 570 deg = 210 + 360
+            a.onDriver(2.008, L0, R0);
+            double const yaw = a.getPose().delta;
+            check(close_to(wrap_pi(yaw - 570 * deg), 0, 1e-12) && std::fabs(yaw) <= kPi,
+                  "cf: HTC 570 deg unwrapped, chain 0 -> estimate " +
+                      std::to_string(yaw / deg) + " deg (same angle, c within +-pi)");
+        }
+        {
+            // drift rejection: the filter believes b = 0.90 m, the walker has 0.88 m,
+            // no gyro: the chain yaw drifts like a ramp; HTC (truth) at 10 Hz corrects it
+            Parameters p = prm;
+            p.wheel_base = 0.90;
+            AsyncFusion a(p);
+            double const b_true = 0.88, k = 2 * kPi * 0.088 / 4096;
+            double const v = 0.3, w = 0.2; // [m/s], [rad/s]: circles of 1.5 m radius
+            double x = 0, y = 0, th = 0, sl = 0, sr = 0;
+            a.reset(0, L0, R0);
+            double worst_tail = 0, worst_chain = 0;
+            for (int i = 1; i <= 7500; ++i) { // 60 s
+                double const t = 0.008 * i, dt = 0.008;
+                x += v * dt * std::cos(th + w * dt / 2);
+                y += v * dt * std::sin(th + w * dt / 2);
+                th += w * dt;
+                sl += (v - w * b_true / 2) * dt;
+                sr += (v + w * b_true / 2) * dt;
+                if (i % 25 == 0) // HTC every 0.2 s, exactly at this driver instant
+                    a.onHtc(t, x, y, wrap_pi(th));
+                a.onDriver(t, L0 + std::llround(sl / k), R0 + std::llround(sr / k));
+                double const eyaw = std::fabs(wrap_pi(a.getPose().delta - th));
+                double const ech = std::fabs(wrap_pi(a.getChain().delta - th));
+                worst_chain = std::max(worst_chain, ech);
+                if (t > 40)
+                    worst_tail = std::max(worst_tail, std::max(eyaw / 0.1,
+                                                               std::hypot(a.getPose().x - x,
+                                                                          a.getPose().y - y) /
+                                                                   0.05));
+            }
+            check(worst_chain > 0.2, "cf: drift test, chain yaw error reaches " +
+                                         std::to_string(worst_chain / deg) + " deg");
+            check(worst_tail < 1, "cf: estimate after 40 s within 0.1 deg and 5 cm of the truth "
+                                  "(worst / tolerance = " +
+                                      std::to_string(worst_tail) + ")");
+        }
+        {
+            // reset: correction off and HTC unused until a NEW sample
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onHtc(0.004, 5, 5, 0);
+            a.onDriver(0.008, L0, R0);
+            a.reset(1.0, L0, R0);
+            a.onDriver(1.008, L0, R0);
+            check(!a.correctionOn() && a.getPose().x == 0,
+                  "cf: after reset, the old HTC sample is not reused");
+        }
+    }
+
+    // ---- 13. complementary filter in the plugin ------------------------------
+    {
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        g.load_data(drv(msg(0)), "driver");
+        g.process(out);
+        g.load_data(htcm(msg(0.005), -1.28, 0.78, 1.0), "htc");
+        g.load_data(drv(msg(0.008)), "driver");
+        check(g.process(out) == rt::success && out["correction"].value("on", false) &&
+                  close_to(out["pose"].value("x", 0.0), -1.28, 1e-12) &&
+                  close_to(out["pose"].value("y", 0.0), 0.78, 1e-12) &&
+                  close_to(out["pose"].value("yaw", 0.0), 1.0, 1e-12),
+              "cf plugin: first HTC -> pose = HTC, correction.on");
+        check(out.contains("chain") && close_to(out["chain"].value("x", -1.0), 0, 1e-12),
+              "cf plugin: 'chain' published (encoder-gyro, still at 0)");
+        json p = good_params();
+        p["fc_p"] = 0;
+        g.set_params(p);
+        check(g.load_data(drv(msg(0)), "driver") == rt::critical && error_has(g, "fc_p"),
+              "config: fc_p = 0 -> critical");
     }
 
     // ---- result --------------------------------------------------------------

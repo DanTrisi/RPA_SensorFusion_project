@@ -5,8 +5,12 @@
 //
 // Step 3: attitude from encoders + gyro (slides 20-26), position from the
 // encoders with the fused attitude.
-// Step 4: HTC samples parsed, yaw from R, unwrapped and stored; the HTC
-// correction comes in step 5.
+// Step 4: HTC samples parsed, yaw from R, unwrapped and stored.
+// Step 5: complementary filter in "chain + correction" form (slides 27-35):
+//   estimate = chain + c,   c = H_LP{ HTC - chain }
+// for delta, x and y. The chain is the encoder-gyro dead reckoning; H_LP is the
+// low-pass branch of a 3rd-order Butterworth pair, H_LP = 1 - H_HP, written in
+// state variables and integrated with the real dt (see LowPass3).
 
 #include <cmath>
 #include <cstdint>
@@ -27,6 +31,56 @@ struct Parameters {
     // HTC
     double htc_timeout = 0.5; // [s] an HTC sample older than this is lost (step 6), and a
                               //     sample farther back than this is a time jump, not a duplicate
+    // complementary filter cutoffs (slides 31, 34): below fc the HTC wins, above it
+    // the encoder-gyro chain wins
+    double fc_delta = 0.05; // [Hz] attitude
+    double fc_p = 0.05;     // [Hz] position (x and y)
+};
+
+// Low-pass branch of the 3rd-order Butterworth complementary pair, in state variables.
+//
+// High-pass: H_HP = s^3 / A,  A = s^3 + 2wc s^2 + 2wc^2 s + wc^3  (butter(3, wc, 'high'))
+// Low-pass:  H_LP = 1 - H_HP = (2wc s^2 + 2wc^2 s + wc^3) / A
+// H_LP is the closed loop of a triple integrator driven by the error e = d - c:
+//   dc/dt  = k1 e + z2
+//   dz2/dt = k2 e + z3          k1 = 2wc, k2 = 2wc^2, k3 = wc^3
+//   dz3/dt = k3 e
+// (c = (k1 s^2 + k2 s + k3)/s^3 * e  ->  c/d = H_LP). Written this way the filter
+// has no fixed Tc: each driver step integrates it over its own dt, with d held
+// constant (the last innovation). RK4, with sub-steps so that wc*h <= 0.05.
+// Three integrators: a constant, a ramp and a parabola in d are followed with zero
+// steady-state error, i.e. the chain drift is rejected up to 1/s^3.
+struct LowPass3 {
+    double c = 0, z2 = 0, z3 = 0;
+
+    void init(double d) {
+        c = d;
+        z2 = z3 = 0;
+    }
+
+    void step(double d, double dt, double wc) {
+        if (!(dt > 0) || !(wc > 0))
+            return;
+        double const k1 = 2 * wc, k2 = 2 * wc * wc, k3 = wc * wc * wc;
+        int const n = static_cast<int>(std::ceil(wc * dt / 0.05));
+        double const h = dt / (n > 0 ? n : 1);
+        auto f = [&](double c_, double z2_, double z3_, double out[3]) {
+            double const e = d - c_;
+            out[0] = k1 * e + z2_;
+            out[1] = k2 * e + z3_;
+            out[2] = k3 * e;
+        };
+        for (int i = 0; i < (n > 0 ? n : 1); ++i) {
+            double a[3], b[3], g[3], q[3];
+            f(c, z2, z3, a);
+            f(c + h / 2 * a[0], z2 + h / 2 * a[1], z3 + h / 2 * a[2], b);
+            f(c + h / 2 * b[0], z2 + h / 2 * b[1], z3 + h / 2 * b[2], g);
+            f(c + h * g[0], z2 + h * g[1], z3 + h * g[2], q);
+            c += h / 6 * (a[0] + 2 * b[0] + 2 * g[0] + q[0]);
+            z2 += h / 6 * (a[1] + 2 * b[1] + 2 * g[1] + q[1]);
+            z3 += h / 6 * (a[2] + 2 * b[2] + 2 * g[2] + q[2]);
+        }
+    }
 };
 
 struct Pose {
@@ -78,10 +132,18 @@ public:
         _meters_per_tick = (2 * kPi * _param.wheel_radius) / _param.ticks_per_rev;
     }
 
-    // Pose back to 0; the given time and encoder counts become the reference.
-    // The gyro integral is kept (it is not tied to the pose), only re-referenced.
+    // Chain and estimate back to 0, correction off until the next HTC sample; the
+    // given time and encoder counts become the reference.
+    // The gyro integral is kept (it is not tied to the pose), only re-referenced. The
+    // last HTC sample is kept too, but it is not used again: it belongs to the time
+    // before the reset (a bag restart, a counter reset).
     void reset(const double time, const std::int64_t l_counter, const std::int64_t r_counter) {
-        _pose = Pose{};
+        _chain = Pose{};
+        _est = Pose{};
+        _corr_on = false;
+        _htc_new = false;
+        _lp_delta = _lp_x = _lp_y = LowPass3{};
+        _inn = Pose{};
         _last_l_counter = l_counter;
         _last_r_counter = r_counter;
         _t = time;
@@ -125,7 +187,7 @@ public:
     // The yaw is unwrapped: each sample adds the wrapped difference from the previous
     // raw yaw, so it stays continuous across +-pi (the walker turns < pi between two
     // samples: 0.1 s apart, |omega| < 1 rad/s on the bag).
-    // Step 4 only stores it; the correction uses it from step 5.
+    // The next driver step turns it into the innovation of the correction filter.
     // Returns false if the sample is rejected (duplicate or slightly out of order).
     bool onHtc(const double t, const double x, const double y, const double yaw) {
         if (_have_htc) {
@@ -141,6 +203,7 @@ public:
         _htc.t = t;
         _htc.x = x;
         _htc.y = y;
+        _htc_new = true;
         return true;
     }
 
@@ -189,11 +252,45 @@ public:
             st.d_delta_EG = st.d_delta_E;
         }
 
-        // 5. position with the mean fused heading of the step
-        double const heading_mid = _pose.delta + st.d_delta_EG / 2;
-        _pose.x += std::cos(heading_mid) * _d_s;
-        _pose.y += std::sin(heading_mid) * _d_s;
-        _pose.delta += st.d_delta_EG;
+        // 5. chain: attitude delta^EG, position integrated with the mean CORRECTED
+        //    heading delta^EG + c_delta, so that the position chain lives in the HTC
+        //    (arena) frame and x^H - x^chain varies slowly, as H_LP expects
+        double const heading_mid = _chain.delta + _lp_delta.c + st.d_delta_EG / 2;
+        _chain.x += std::cos(heading_mid) * _d_s;
+        _chain.y += std::sin(heading_mid) * _d_s;
+        _chain.delta += st.d_delta_EG;
+
+        // 6. correction c = H_LP{HTC - chain} (slides 29-35)
+        //    A new HTC sample sets the innovation d = HTC - chain, then held until the
+        //    next sample: what is held is the slowly varying offset, not the HTC pose,
+        //    so the estimate keeps moving with the chain between HTC samples.
+        //    The first sample initialises c = d (the estimate jumps onto the HTC).
+        bool just_initialised = false;
+        if (_htc_new) {
+            _htc_new = false;
+            // yaw innovation taken within +-pi of the current correction: robust to
+            // the 2*pi*k between the unwrapped HTC yaw and a chain that restarted at 0
+            _inn.delta = _lp_delta.c + wrap_pi(_htc.yaw - _chain.delta - _lp_delta.c);
+            _inn.x = _htc.x - _chain.x;
+            _inn.y = _htc.y - _chain.y;
+            if (!_corr_on) {
+                _lp_delta.init(_inn.delta);
+                _lp_x.init(_inn.x);
+                _lp_y.init(_inn.y);
+                _corr_on = true;
+                just_initialised = true;
+            }
+        }
+        if (_corr_on && !just_initialised) {
+            _lp_delta.step(_inn.delta, dt, 2 * kPi * _param.fc_delta);
+            _lp_x.step(_inn.x, dt, 2 * kPi * _param.fc_p);
+            _lp_y.step(_inn.y, dt, 2 * kPi * _param.fc_p);
+        }
+
+        // 7. estimate = chain + correction (= chain until the first HTC sample)
+        _est.x = _chain.x + _lp_x.c;
+        _est.y = _chain.y + _lp_y.c;
+        _est.delta = _chain.delta + _lp_delta.c;
 
         _step = st;
         _last_l_counter = l_counter;
@@ -208,8 +305,24 @@ public:
         }
     }
 
+    // fused estimate: chain + correction
     const Pose &getPose() const {
-        return _pose;
+        return _est;
+    }
+    // encoder-gyro dead reckoning (the chain)
+    const Pose &getChain() const {
+        return _chain;
+    }
+    // correction c of delta, x, y (0 until the first HTC sample)
+    Pose getCorrection() const {
+        return Pose{_lp_x.c, _lp_y.c, _lp_delta.c};
+    }
+    // innovation d = HTC - chain held by the correction filter
+    const Pose &getInnovation() const {
+        return _inn;
+    }
+    bool correctionOn() const {
+        return _corr_on;
     }
     double getDS() const {
         return _d_s;
@@ -280,7 +393,8 @@ private:
 
     double _meters_per_tick = 0;
     Parameters _param;
-    Pose _pose;
+    Pose _chain; // encoder-gyro dead reckoning
+    Pose _est;   // chain + correction, the published pose
     std::int64_t _last_l_counter = 0, _last_r_counter = 0;
     double _t = 0.0;       // time of the last driver step [s]
     double _d_s = 0.0;     // last step [m]
@@ -300,4 +414,11 @@ private:
     bool _have_htc = false;
     HtcSample _htc;
     double _htc_raw_yaw = 0;
+    bool _htc_new = false; // a sample arrived since the last driver step
+
+    // correction filters (one per channel), their held innovation, on after the
+    // first HTC sample
+    LowPass3 _lp_delta, _lp_x, _lp_y;
+    Pose _inn;
+    bool _corr_on = false;
 };

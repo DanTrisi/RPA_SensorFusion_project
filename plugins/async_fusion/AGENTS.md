@@ -20,9 +20,11 @@ and one publish on `ego_state_1`; IMU and HTC messages only update internal
 state (`load_data` returns `retry`). Time comes from `timestamp.$date` of each
 message, never from the arrival time or `timecode`.
 
-Status: step 4 of 7 — attitude from encoders + gyro (slides 20-26), position from
-the encoders with that attitude. HTC samples are parsed (yaw from `Htracker.pose.R`,
-unwrapped) and published for comparison, but do not correct the pose yet (step 5). The math is in
+Status: step 5 of 7 — complementary filter in "chain + correction" form
+(slides 20-35). The chain is the encoder-gyro dead reckoning; the published pose
+is chain + c, with c = H_LP{HTC − chain} for yaw, x and y, H_LP the low-pass of a
+3rd-order Butterworth pair in state variables, integrated with the real dt.
+Not yet (step 6): HTC latency buffer, outlier gate, HTC timeout. The math is in
 [`src/async_fusion.hpp`](src/async_fusion.hpp) (class `AsyncFusion`, no MADS, no JSON);
 `src/async_fusion.cpp` is the shell: parsing, timing checks, output.
 
@@ -48,6 +50,8 @@ returns `critical`.
 | `imu.max_age` | number | 0.1 | [s] a gyro sample farther than this from the driver instant is lost: that step uses the encoders only; a gap or jump larger than this between IMU samples restarts the gyro integral |
 | `xi_straight` | number ≥ 0 | 0.25 | ξ_R = σ_E/σ_G on a straight path (μ = 0): encoders weigh 94 % |
 | `xi_turn` | number ≥ 0 | 4 | ξ_R turning on the spot (μ = 1): gyro weighs 94 % |
+| `fc_delta` | number | 0.05 | [Hz] cutoff of the attitude correction: below it the HTC yaw wins, above it the chain |
+| `fc_p` | number | 0.05 | [Hz] cutoff of the position correction (x and y) |
 | `rho_speed_ref` | number | 0.05 | [m/s] mean wheel speed v at which ρ = tanh(v / v_ref) = 0.76; ρ → 0 standing, so the gyro is ignored at rest |
 
 Attitude fusion of one driver step: μ = |Δs_R − Δs_L| / (|Δs_R| + |Δs_L| + ε),
@@ -70,8 +74,11 @@ is ignored with an `error` event. The pose is in the odometry frame: it starts a
 
 | Field | Type | Unit | Meaning |
 |---|---|---|---|
-| `pose.x`, `pose.y` | number | m | position of the wheel midpoint |
-| `pose.yaw` | number | rad | heading δ, counter-clockwise positive, **not wrapped** |
+| `pose.x`, `pose.y` | number | m | fused position of the wheel midpoint: arena (HTC) frame from the first HTC sample on, odometry frame (starting at 0) before it |
+| `pose.yaw` | number | rad | fused heading δ̂ = δ^EG + c_δ, counter-clockwise positive, **not wrapped** |
+| `chain.x`, `.y`, `.yaw` | number | m, rad | encoder-gyro dead reckoning; its position is integrated with the corrected heading, so it lives in the arena frame too |
+| `correction.on` | bool | — | false until the first HTC sample (after a start or a reset) |
+| `correction.x`, `.y`, `.yaw` | number | m, rad | c = pose − chain |
 | `odom.ds` | number | m | displacement of the wheel midpoint in the last step |
 | `odom.d_delta` | number | rad | heading change in the last step, from the encoders |
 | `attitude.d_delta_E`, `.d_delta_G`, `.d_delta_EG` | number | rad | encoder, gyro (bias removed, 0 without gyro) and fused heading change of the last step; `pose.yaw` integrates `d_delta_EG` |
