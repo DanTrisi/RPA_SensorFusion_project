@@ -10,6 +10,7 @@ Left, one 3D view seen from above (z up):
   /world/vive/...     orange         same for the Vive tracker (htc)
   /world/odom/...     cyan           same for the encoder odometry (odom_path)
   /world/fused/...    magenta        same for the complementary filter (ego_state_2, fuse_filter plugin)
+  /world/async/...    red            same for the async_fusion plugin (ego_state_1)
   /world/*/start      green square   first position received
   /legend             small 2D view under the 3D one: colour -> trajectory name
                       (Rerun 3D views have no legend)
@@ -21,7 +22,7 @@ one line per trajectory of the 3D view (same colours), to compare them:
                         (ego_state.theta and the odometry are not wrapped)
 
 Section [rerun_sink] in mads.ini:
-  sub_topic    = ["ego_state", "htc", "odom_path", "ego_state_2"]   (the topics of TRACKS)
+  sub_topic    = ["ego_state", "htc", "odom_path", "ego_state_2", "ego_state_1"]   (the topics of TRACKS)
   rerun_venv   = ".venv"   venv holding rerun-sdk (same version as the viewer),
                            relative to the cwd
   strip_every  = 5         re-log the path line every N messages (lighter viewer)
@@ -47,7 +48,7 @@ rr = None  # rerun module, imported in setup() after fixing sys.path otw it impo
 
 # RGB colors in the format accepted by Rerun
 BLUE, ORANGE, GREEN = [30, 110, 255], [255, 140, 0], [0, 200, 0]
-CYAN, MAGENTA = [0, 190, 200], [230, 0, 180]
+CYAN, MAGENTA, RED = [0, 190, 200], [230, 0, 180], [220, 30, 30]
 
 
 # utility function that extracts the pose from the messages of the topic "ego_state"
@@ -70,8 +71,8 @@ def _odom_pose(d):
     return p["x"], p["y"], p["theta"]
 
 
-# utility function that extracts the pose from the messages of the topic "ego_state_2"
-# (published by the fuse_filter plugin: complementary filter encoders + gyro + HTC)
+# utility function that extracts the pose from the messages of the topics "ego_state_2"
+# (fuse_filter plugin) and "ego_state_1" (async_fusion plugin): both publish pose.{x, y, yaw}
 def _fused_pose(d):
     p = d["pose"]
     return p["x"], p["y"], p["yaw"]
@@ -83,6 +84,7 @@ TRACKS = {
     "htc": {"name": "vive", "color": ORANGE, "pose": _vive_pose},
     "odom_path": {"name": "odom", "color": CYAN, "pose": _odom_pose},
     "ego_state_2": {"name": "fused", "color": MAGENTA, "pose": _fused_pose},
+    "ego_state_1": {"name": "async", "color": RED, "pose": _fused_pose},
 }
 
 # time-series plots: entity path -> (title, index of the pose component)

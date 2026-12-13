@@ -17,8 +17,11 @@
 #include <pugg/Kernel.h>
 
 // other includes as needed here
+#include "async_fusion.hpp"
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -34,7 +37,10 @@ using json = nlohmann::json;
 
 // static constants
 
-static constexpr double kMaxGap = 1.0; // [s];
+static constexpr double kMaxGap = 1.0; // [s] larger |dt| between drivers = time jump
+// [ticks] larger |increment| in one driver step = counter reset or corrupted data
+// (1/4 wheel turn in ~8 ms, about 17 m/s)
+static constexpr std::int64_t kMaxTicksStep = 1024;
 
 //   _____                 _   _
 //  |  ___|   _ _ __   ___| |_(_) ___  _ __  ___
@@ -75,6 +81,22 @@ static std::optional<double> positive(json const &obj, char const *key) {
     if (!(value > 0) || !std::isfinite(value))
         return std::nullopt;
     return value;
+}
+
+/*
+integer encoders[key] of a driver message as int64, nullopt if missing or not an integer. Never
+throws.
+*/
+static std::optional<std::int64_t> encoder_ticks(json const &msg, char const *key) {
+    auto it = msg.find("encoders");
+    if (it == msg.end() || !it->is_object()) {
+        return std::nullopt;
+    }
+    auto it2 = it->find(key);
+    if (it2 == it->end() || !it2->is_number_integer()) {
+        return std::nullopt;
+    }
+    return it2->get<std::int64_t>();
 }
 
 // shortest readable text of a double, e.g. 0.088 -> "0.088"
@@ -121,7 +143,6 @@ public:
                 _error = "no valid timestamp.$date in '" + topic + "' message";
                 return return_type::error;
             }
-
             if (topic == "htc") {
                 ++_n_htc;
                 return return_type::retry; // only the driver should call the process()
@@ -130,7 +151,21 @@ public:
                 ++_n_imu;
                 return return_type::retry; // only the driver should call the process()
             }
-            _t_in = *t; // driver
+            // driver
+            std::optional<std::int64_t> l_count = encoder_ticks(input, "left");
+            std::optional<std::int64_t> r_count = encoder_ticks(input, "right");
+            if (!l_count || !r_count) {
+                _error = "driver message without integer encoders.left/right";
+                return return_type::error;
+            }
+            _l_count = *l_count;
+            _r_count = *r_count;
+            _t_in = *t;
+            // copied as they are into the output, so a replay keeps the bag's time
+            auto ts = input.find("timestamp"); // present: stamp_s() validated it
+            _timestamp = ts != input.end() ? *ts : json(nullptr);
+            auto tc = input.find("timecode"); // may be missing
+            _timecode = tc != input.end() ? *tc : json(nullptr);
             return return_type::success;
         } catch (std::exception const &e) {
             _error = std::string("async_fusion: load_data: ") + e.what();
@@ -150,9 +185,7 @@ public:
         try {
             out.clear();
             if (!_t_prev) {
-                _t_prev = _t_in;
-                _n_imu = 0;
-                _n_htc = 0;
+                restart(); // first driver: time and encoder reference, pose = 0
                 return return_type::retry;
             }
             double dt = _t_in - *_t_prev;
@@ -161,20 +194,39 @@ public:
             }
             if (dt < -kMaxGap || dt > kMaxGap) {
                 _error = "time jump of " + to_string(dt) + " s: re-initialised";
-                _t_prev = _t_in;
-                _n_imu = 0;
-                _n_htc = 0;
+                restart();
                 return return_type::error;
             }
             if (-kMaxGap <= dt && dt <= 0) {
                 _error = "non-increasing driver timestamp (dt = " + to_string(dt) + " )";
                 return return_type::error;
             }
+            // encoder plausibility: more than kMaxTicksStep in one step means a
+            // counter reset or corrupted data, not motion
+            std::int64_t const dl = _l_count - _fusion.getLastLCounter();
+            std::int64_t const dr = _r_count - _fusion.getLastRCounter();
+            if (std::llabs(dl) > kMaxTicksStep || std::llabs(dr) > kMaxTicksStep) {
+                _error = "encoder jump of " + to_string(dl) + " / " + to_string(dr) +
+                         " ticks (left / right) in one step: re-initialised";
+                restart();
+                return return_type::error;
+            }
 
+            _fusion.onDriver(_t_in, _l_count, _r_count);
+            Pose const &p = _fusion.getPose();
+
+            out["pose"] = {{"x", p.x}, {"y", p.y}, {"yaw", p.delta}}; // [m], [m], [rad] unwrapped
+            out["odom"] = {{"ds", _fusion.getDS()},                      // last step [m]
+                           {"d_delta", _fusion.getDDelta()}};            // last step [rad]
             out["t"] = _t_in;      // [s] since midnight, of this driver message
             out["dt"] = dt;        // [s] since the previous driver message
             out["n_imu"] = _n_imu; // IMU messages received since the previous driver
             out["n_htc"] = _n_htc; // HTC messages since the previous driver
+            // the driver's time, so a bag replay publishes the bag's time, not the PC's
+            if (!_timestamp.is_null())
+                out["timestamp"] = _timestamp;
+            if (!_timecode.is_null())
+                out["timecode"] = _timecode;
 
             _t_prev = _t_in;
             _n_htc = _n_imu = 0;
@@ -198,18 +250,18 @@ public:
     void set_params(const json &params) override {
         try {
             Filter::set_params(params);
+            // Defaults for parameters
+            _params["ticks_per_rev"] = 4096;
 
-            // provide sensible defaults for the parameters by setting e.g.
-            //_params["some_field"] = "default_value";
-            // more here...
-
-            // then merge the defaults with the actually provided parameters
-            // params needs to be cast to json
             _params.merge_patch(params);
 
             // Check mandatory parameters
             std::string bad;
             auto add = [&bad](char const *k) { bad += bad.empty() ? k : std::string(", ") + k; };
+
+            auto t = positive(_params, "ticks_per_rev");
+            if (!t)
+                add("ticks_per_rev");
 
             auto r = positive(_params, "wheel_radius");
             if (!r)
@@ -227,11 +279,11 @@ public:
                 add("imu.sigma_gyro");
 
             if (bad.empty()) {
-                _wheel_radius = *r;
-                _wheel_base = *w;
                 _sigma_gyro = *s;
                 _configured = true;
                 _config_error.clear();
+                _fusion_parameters = Parameters{*r, *w, *t};
+                _fusion = AsyncFusion(_fusion_parameters);
             } else {
                 _configured = false;
                 _config_error = "async_fusion: missing or not > 0: " + bad;
@@ -239,6 +291,7 @@ public:
             }
             _t_prev.reset();
             _n_imu = _n_htc = 0;
+
         } catch (std::exception const &e) {
             _configured = false;
             _config_error = std::string("async_fusion: ") + e.what();
@@ -256,25 +309,34 @@ public:
             return {{"ERROR", _config_error}};
 
         return {
-            {"wheel_radius [m]", fmt(_wheel_radius)},
-            {"wheel_base [m]", fmt(_wheel_base)},
+            {"wheel_radius [m]", fmt(_fusion_parameters.wheel_radius)},
+            {"wheel_base [m]", fmt(_fusion_parameters.wheel_base)},
+            {"ticks_per_rev [ticks/rev]", fmt(_fusion_parameters.ticks_per_rev)},
             {"imu.sigma_gyro [rad/s]", fmt(_sigma_gyro)},
             {"time base", "timestamp.$date (s since midnight)"},
         };
     }
 
 private:
-    // Define the fields that are used to store internal resources
+    // the current driver becomes the time and encoder reference; pose back to 0
+    void restart() {
+        _t_prev = _t_in;
+        _n_imu = 0;
+        _n_htc = 0;
+        _fusion.reset(_t_in, _l_count, _r_count);
+    }
 
-    // configuration (set_params)
     bool _configured = false;
     std::string _config_error;
-    double _wheel_radius = 0;      // [m]
-    double _wheel_base = 0;        // [m]
+    // validated parameters, also shown by info()
+    Parameters _fusion_parameters;
     double _sigma_gyro = 0;        // [rad/s]
     std::optional<double> _t_prev; // previous driver time [s]
     double _t_in = 0;              // current driver time [s]
     unsigned _n_imu = 0, _n_htc = 0;
+    std::int64_t _l_count = 0, _r_count = 0; // encoder counts of the current driver [ticks]
+    json _timestamp, _timecode;               // of the current driver, copied to the output
+    AsyncFusion _fusion;
 };
 
 /*
@@ -319,6 +381,13 @@ json msg(double s) {
 
     return {{"timestamp", {{"$date", buf}}}};
 }
+// driver message: m plus encoders (left, right) and a timecode, as sent by the walker
+json drv(json m, std::int64_t left = 37000, std::int64_t right = 34000) {
+    m["encoders"] = {{"left", left}, {"right", right}};
+    m["timecode"] = 30631.4;
+    return m;
+}
+
 // valid configuration, as in mads.ini [async_fusion]
 json good_params() {
     return {{"wheel_radius", 0.088}, {"wheel_base", 0.88}, {"imu", {{"sigma_gyro", 0.01}}}};
@@ -362,7 +431,7 @@ int main(int argc, char const *argv[]) {
         json p = good_params();
         (void)p.erase("wheel_base");
         f.set_params(p);
-        check(f.load_data(msg(0), "driver") == rt::critical,
+        check(f.load_data(drv(msg(0)), "driver") == rt::critical,
               "config: missing wheel_base -> critical");
         check(error_has(f, "wheel_base"), "config: error names wheel_base");
         check(f.info().count("ERROR") == 1, "config: info() shows ERROR");
@@ -372,7 +441,7 @@ int main(int argc, char const *argv[]) {
         json p = good_params();
         (void)p["imu"].erase("sigma_gyro");
         f.set_params(p);
-        check(f.load_data(msg(0), "driver") == rt::critical,
+        check(f.load_data(drv(msg(0)), "driver") == rt::critical,
               "config: imu without sigma_gyro -> critical");
         check(error_has(f, "imu.sigma_gyro"), "config: error names imu.sigma_gyro");
     }
@@ -381,7 +450,7 @@ int main(int argc, char const *argv[]) {
         json p = good_params();
         p["wheel_radius"] = -1;
         f.set_params(p);
-        check(f.load_data(msg(0), "driver") == rt::critical,
+        check(f.load_data(drv(msg(0)), "driver") == rt::critical,
               "config: wheel_radius = -1 -> critical");
     }
     {
@@ -389,7 +458,7 @@ int main(int argc, char const *argv[]) {
         json p = good_params();
         p["wheel_base"] = "0.88";
         f.set_params(p);
-        check(f.load_data(msg(0), "driver") == rt::critical,
+        check(f.load_data(drv(msg(0)), "driver") == rt::critical,
               "config: wheel_base as string -> critical");
     }
     {
@@ -397,7 +466,7 @@ int main(int argc, char const *argv[]) {
         json p = good_params();
         p["wheel_base"] = 1; // TOML integer
         f.set_params(p);
-        check(f.load_data(msg(0), "driver") == rt::success, "config: integer wheel_base accepted");
+        check(f.load_data(drv(msg(0)), "driver") == rt::success, "config: integer wheel_base accepted");
     }
     {
         Async_fusionPlugin f;
@@ -413,12 +482,12 @@ int main(int argc, char const *argv[]) {
     f.set_params(good_params());
     check(f.load_data(msg(0), "calibrated_imu") == rt::retry, "seq: imu -> retry");
     check(f.load_data(msg(0), "htc") == rt::retry, "seq: htc -> retry");
-    check(f.load_data(msg(0), "driver") == rt::success, "seq: first driver load_data -> success");
+    check(f.load_data(drv(msg(0)), "driver") == rt::success, "seq: first driver load_data -> success");
     check(f.process(out) == rt::retry, "seq: first driver process -> retry (no dt yet)");
     f.load_data(msg(0.002), "calibrated_imu");
     f.load_data(msg(0.004), "calibrated_imu");
     f.load_data(msg(0.005), "htc");
-    check(f.load_data(msg(0.008), "driver") == rt::success,
+    check(f.load_data(drv(msg(0.008)), "driver") == rt::success,
           "seq: second driver load_data -> success");
     check(f.process(out) == rt::success, "seq: second driver process -> success");
     check(close_to(out.value("dt", -1.0), 0.008, 1e-9), "seq: dt = 0.008 s");
@@ -430,16 +499,16 @@ int main(int argc, char const *argv[]) {
     check(f.load_data(json{{"x", 1}}, "driver") == rt::error,
           "bad: driver without timestamp -> error");
     check(error_has(f, "timestamp"), "bad: error mentions timestamp");
-    check(f.load_data(msg(0.016), "driver") == rt::success, "bad: next valid driver -> success");
+    check(f.load_data(drv(msg(0.016)), "driver") == rt::success, "bad: next valid driver -> success");
     check(f.process(out) == rt::success, "bad: next valid driver process -> success");
     check(close_to(out.value("dt", -1.0), 0.008, 1e-9),
           "bad: dt = 0.008 s (bad message left no trace)");
     check(out.value("n_imu", 99u) == 0, "bad: counters reset after publish");
 
-    check(f.load_data(msg(0.016), "driver") == rt::success,
+    check(f.load_data(drv(msg(0.016)), "driver") == rt::success,
           "dup: duplicate driver load_data -> success");
     check(f.process(out) == rt::error, "dup: duplicate driver process -> error");
-    check(f.load_data(msg(0.024), "driver") == rt::success, "dup: following driver -> success");
+    check(f.load_data(drv(msg(0.024)), "driver") == rt::success, "dup: following driver -> success");
     check(f.process(out) == rt::success && close_to(out.value("dt", -1.0), 0.008, 1e-9),
           "dup: dt = 0.008 s after the duplicate");
 
@@ -449,9 +518,9 @@ int main(int argc, char const *argv[]) {
     {
         Async_fusionPlugin g;
         g.set_params(good_params());
-        g.load_data(msg_date("2026-10-08T23:59:59.995+0200"), "driver");
+        g.load_data(drv(msg_date("2026-10-08T23:59:59.995+0200")), "driver");
         g.process(out);
-        g.load_data(msg_date("2026-10-09T00:00:00.003+0200"), "driver");
+        g.load_data(drv(msg_date("2026-10-09T00:00:00.003+0200")), "driver");
         check(g.process(out) == rt::success && close_to(out.value("dt", -1.0), 0.008, 1e-9),
               "midnight: dt = 0.008 s across 00:00");
     }
@@ -460,21 +529,21 @@ int main(int argc, char const *argv[]) {
     // f's last published driver is at 08:00:00.024.
     {
         // small out-of-order message: error, reference kept
-        check(f.load_data(msg(0.020), "driver") == rt::success, "order: older driver load_data");
+        check(f.load_data(drv(msg(0.020)), "driver") == rt::success, "order: older driver load_data");
         check(f.process(out) == rt::error && error_has(f, "non-increasing"),
               "order: 4 ms in the past -> error, not a jump");
-        check(f.load_data(msg(0.032), "driver") == rt::success && f.process(out) == rt::success &&
+        check(f.load_data(drv(msg(0.032)), "driver") == rt::success && f.process(out) == rt::success &&
                   close_to(out.value("dt", -1.0), 0.008, 1e-9),
               "order: next dt measured from the kept reference (0.008 s)");
     }
     {
         // bag restarted while the plugin runs: 50 s back in time
         f.load_data(msg(0.036), "calibrated_imu"); // counted before the jump...
-        check(f.load_data(msg_date("2026-10-08T07:59:10.000+0200"), "driver") == rt::success,
+        check(f.load_data(drv(msg_date("2026-10-08T07:59:10.000+0200")), "driver") == rt::success,
               "replay: restarted driver load_data -> success");
         check(f.process(out) == rt::error && error_has(f, "jump"),
               "replay: 50 s back -> error 'time jump'");
-        check(f.load_data(msg_date("2026-10-08T07:59:10.008+0200"), "driver") == rt::success &&
+        check(f.load_data(drv(msg_date("2026-10-08T07:59:10.008+0200")), "driver") == rt::success &&
                   f.process(out) == rt::success,
               "replay: next driver -> success (re-initialised)");
         check(close_to(out.value("dt", -1.0), 0.008, 1e-9), "replay: dt = 0.008 s");
@@ -484,11 +553,11 @@ int main(int argc, char const *argv[]) {
         // forward gap: the driver was silent for 5 s
         Async_fusionPlugin g;
         g.set_params(good_params());
-        g.load_data(msg(0), "driver");
+        g.load_data(drv(msg(0)), "driver");
         g.process(out);
-        g.load_data(msg(5), "driver");
+        g.load_data(drv(msg(5)), "driver");
         check(g.process(out) == rt::error && error_has(g, "jump"), "gap: 5 s forward -> error");
-        g.load_data(msg(5.008), "driver");
+        g.load_data(drv(msg(5.008)), "driver");
         check(g.process(out) == rt::success && close_to(out.value("dt", -1.0), 0.008, 1e-9),
               "gap: next driver -> dt = 0.008 s");
     }
@@ -496,11 +565,142 @@ int main(int argc, char const *argv[]) {
         // midnight wrap that is also a jump (23:00 -> 00:30) must not be published
         Async_fusionPlugin g;
         g.set_params(good_params());
-        g.load_data(msg_date("2026-10-08T23:00:00.000+0200"), "driver");
+        g.load_data(drv(msg_date("2026-10-08T23:00:00.000+0200")), "driver");
         g.process(out);
-        g.load_data(msg_date("2026-10-09T00:30:00.000+0200"), "driver");
+        g.load_data(drv(msg_date("2026-10-09T00:30:00.000+0200")), "driver");
         check(g.process(out) == rt::error && error_has(g, "jump"),
               "midnight + 90 min gap -> error 'time jump'");
+    }
+
+    // ---- 5b. driver encoders (load_data) -------------------------------------
+    {
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        check(g.load_data(msg(0), "driver") == rt::error && error_has(g, "encoders"),
+              "enc: driver without encoders -> error");
+        json m = drv(msg(0));
+        m["encoders"].erase("right");
+        check(g.load_data(m, "driver") == rt::error, "enc: encoders without right -> error");
+        m = drv(msg(0));
+        m["encoders"]["left"] = "abc";
+        check(g.load_data(m, "driver") == rt::error, "enc: encoders.left is a string -> error");
+        m = drv(msg(0));
+        m["encoders"]["left"] = 76034.7;
+        check(g.load_data(m, "driver") == rt::error, "enc: encoders.left not an integer -> error");
+        m = drv(msg(0));
+        m["encoders"] = 5;
+        check(g.load_data(m, "driver") == rt::error, "enc: encoders not an object -> error");
+        m = drv(msg(0));
+        m.erase("timecode");
+        check(g.load_data(m, "driver") == rt::success, "enc: driver without timecode -> success");
+    }
+
+    // ---- 5c. pose output (process) -------------------------------------------
+    {
+        double const k = 2 * kPi * 0.088 / 4096; // [m/tick]
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        g.load_data(drv(msg(0), 37000, 34000), "driver");
+        g.process(out); // first driver: reference
+        json in = drv(msg(0.008), 37100, 34100);
+        g.load_data(in, "driver");
+        check(g.process(out) == rt::success && out.contains("pose") && out.contains("odom"),
+              "pose: +100 ticks on both wheels -> success with pose and odom");
+        check(close_to(out["pose"].value("x", -1.0), 100 * k, 1e-12) &&
+                  close_to(out["pose"].value("y", -1.0), 0, 1e-12) &&
+                  close_to(out["pose"].value("yaw", -1.0), 0, 1e-12),
+              "pose: x = 100*k, y = yaw = 0");
+        check(close_to(out["odom"].value("ds", -1.0), 100 * k, 1e-12) &&
+                  close_to(out["odom"].value("d_delta", -1.0), 0, 1e-12),
+              "pose: odom.ds = 100*k, odom.d_delta = 0");
+        check(out["timestamp"] == in["timestamp"] && out["timecode"] == in["timecode"],
+              "pose: timestamp and timecode copied from the driver");
+
+        g.load_data(drv(msg(0.016), 37100 + 2000, 34200), "driver");
+        check(g.process(out) == rt::error && error_has(g, "encoder jump"),
+              "pose: +2000 ticks in one step -> error 'encoder jump'");
+        g.load_data(drv(msg(0.024), 39100, 34200), "driver"); // no motion since the reset
+        check(g.process(out) == rt::success && close_to(out["pose"].value("x", -1.0), 0, 1e-12),
+              "pose: after the encoder jump the pose restarts from 0");
+
+        g.load_data(drv(msg(5), 39100, 34200), "driver");
+        g.process(out); // time jump -> re-initialised
+        g.load_data(drv(msg(5.008), 39150, 34250), "driver");
+        check(g.process(out) == rt::success &&
+                  close_to(out["pose"].value("x", -1.0), 50 * k, 1e-12),
+              "pose: after a time jump the pose restarts from 0");
+    }
+
+    // ---- 6. AsyncFusion (pure math, no plugin) ------------------------------
+    {
+        Parameters const prm{0.088, 0.88, 4096};
+        double const k = 2 * kPi * prm.wheel_radius / prm.ticks_per_rev; // [m/tick]
+        double const circ = 2 * kPi * prm.wheel_radius;                  // [m]
+        std::int64_t const L0 = 37000, R0 = 34000; // non-zero reference, as in the bag
+
+        {
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onDriver(0.008, L0 + 4096, R0 + 4096);
+            Pose const &p = a.getPose();
+            check(close_to(p.x, circ, 1e-12) && close_to(p.y, 0, 1e-12) &&
+                      close_to(p.delta, 0, 1e-12),
+                  "fusion: straight, one wheel turn -> x = 2*pi*r, y = delta = 0");
+            check(close_to(a.getDS(), circ, 1e-12) && close_to(a.getDDelta(), 0, 1e-12),
+                  "fusion: straight -> ds = 2*pi*r, d_delta = 0");
+        }
+        {
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onDriver(0.008, L0 - 1024, R0 + 1024);
+            Pose const &p = a.getPose();
+            double const expected = 2 * 1024 * k / prm.wheel_base; // = pi*r/b
+            check(close_to(p.x, 0, 1e-12) && close_to(p.y, 0, 1e-12) &&
+                      close_to(p.delta, expected, 1e-12),
+                  "fusion: spin in place -> x = y = 0, delta = 2*1024*k/b = " +
+                      std::to_string(expected));
+            check(close_to(a.getDDelta(), expected, 1e-12) && close_to(a.getDS(), 0, 1e-12),
+                  "fusion: spin in place -> d_delta = delta, ds = 0");
+            check(p.delta > 0, "fusion: right wheel faster -> delta > 0 (counter-clockwise)");
+        }
+        {
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onDriver(0.008, L0 - 4096, R0 - 4096);
+            check(close_to(a.getPose().x, -circ, 1e-12) && close_to(a.getPose().y, 0, 1e-12),
+                  "fusion: reverse, one wheel turn -> x = -2*pi*r");
+        }
+        {
+            // arc: +10 ticks left, +30 right per step -> circle of radius
+            // R = b/2 * (30+10)/(30-10), centred at (0, R) (left turn)
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            double const R = prm.wheel_base / 2 * (30.0 + 10.0) / (30.0 - 10.0);
+            int off_circle = 0;
+            double worst = 0;
+            for (int i = 1; i <= 100; ++i) {
+                a.onDriver(0.008 * i, L0 + 10 * i, R0 + 30 * i);
+                double const err =
+                    std::fabs(std::hypot(a.getPose().x - 0.0, a.getPose().y - R) - R);
+                worst = std::max(worst, err);
+                if (err > 1e-4)
+                    ++off_circle;
+            }
+            check(off_circle == 0, "fusion: arc, 100 steps on the circle R = " + std::to_string(R) +
+                                       " m (worst error " + std::to_string(worst) + " m)");
+            check(close_to(a.getPose().delta, 100 * 20 * k / prm.wheel_base, 1e-12),
+                  "fusion: arc, delta = sum of the step rotations");
+        }
+        {
+            AsyncFusion a(prm);
+            a.reset(0, L0, R0);
+            a.onDriver(0.008, L0 + 500, R0 + 700); // some motion
+            a.reset(1.0, 50000, 60000);
+            a.onDriver(1.008, 50000, 60000); // zero increment
+            Pose const &p = a.getPose();
+            check(p.x == 0 && p.y == 0 && p.delta == 0 && a.getDS() == 0 && a.getDDelta() == 0,
+                  "fusion: reset -> pose, ds and d_delta back to 0");
+        }
     }
 
     // ---- result --------------------------------------------------------------

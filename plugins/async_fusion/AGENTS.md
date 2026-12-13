@@ -20,7 +20,9 @@ and one publish on `ego_state_1`; IMU and HTC messages only update internal
 state (`load_data` returns `retry`). Time comes from `timestamp.$date` of each
 message, never from the arrival time or `timecode`.
 
-Status: step 1 of 7 (shell) — it publishes timing information, no pose yet.
+Status: step 2 of 7 — encoder-only odometry (no gyro, no HTC yet). The math is in
+[`src/async_fusion.hpp`](src/async_fusion.hpp) (class `AsyncFusion`, no MADS, no JSON);
+`src/async_fusion.cpp` is the shell: parsing, timing checks, output.
 
 - Behavior: **filter** — host agent `mads filter`
 - Class: `Async_fusionPlugin` in [`src/async_fusion.cpp`](src/async_fusion.cpp)
@@ -29,13 +31,16 @@ Status: step 1 of 7 (shell) — it publishes timing information, no pose yet.
 
 ## Parameters
 
-All three keys are required: if any is missing, not a number, or not > 0,
-`info()` shows `ERROR` and the first `load_data()` returns `critical`.
+`wheel_radius`, `wheel_base` and `imu.sigma_gyro` are required; `ticks_per_rev`
+is optional (default 4096). If a required key is missing, or any key is not a
+number or not > 0, `info()` shows `ERROR` and the first `load_data()` returns
+`critical`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `wheel_radius` | number | required | wheel radius [m] (0.088) |
 | `wheel_base` | number | required | distance between the wheels [m] (0.88) |
+| `ticks_per_rev` | number | 4096 | number of encoder ticks per revolution [ticks/rev] (4096) |
 | `imu.sigma_gyro` | number | required | gyro noise std dev [rad/s] (0.01); `imu = { sigma_gyro = 0.01 }` in the INI |
 
 Also set in `[async_fusion]`: `sub_topic = ["driver", "calibrated_imu", "htc"]`,
@@ -43,19 +48,25 @@ Also set in `[async_fusion]`: `sub_topic = ["driver", "calibrated_imu", "htc"]`,
 
 ## Output frames
 
-Topic: `ego_state_1`, one frame per valid `driver` message (except the first,
-which only sets the time reference).
+Topic: `ego_state_1`, one frame per valid `driver` message. No frame (and the
+pose restarts from 0) on the first driver, after a time jump (|dt| > 1 s) and
+after an encoder jump (> 1024 ticks in one step); the last two also emit an
+`error` on `agent_event`. The pose is in the odometry frame: it starts at
+(0, 0, 0) and is not yet aligned with the HTC arena frame.
 
 | Field | Type | Unit | Meaning |
 |---|---|---|---|
+| `pose.x`, `pose.y` | number | m | position of the wheel midpoint |
+| `pose.yaw` | number | rad | heading δ, counter-clockwise positive, **not wrapped** |
+| `odom.ds` | number | m | displacement of the wheel midpoint in the last step |
+| `odom.d_delta` | number | rad | heading change in the last step |
 | `t` | number | s | time of this driver message, seconds since local midnight |
 | `dt` | number | s | time since the previous driver message (midnight wrap handled) |
 | `n_imu` | integer | — | valid IMU messages received since the previous driver |
 | `n_htc` | integer | — | valid HTC messages received since the previous driver |
 | `agent_id` | string | — | present when the agent has an id |
 
-`timestamp`/`timecode` are added by MADS at publish time (step 1); from step 2
-the plugin copies the driver's ones.
+| `timestamp`, `timecode` | object, number | — | copied from the driver message, so a bag replay keeps the bag's time |
 
 ## Conventions for this project
 
