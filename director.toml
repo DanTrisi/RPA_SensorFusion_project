@@ -87,15 +87,16 @@ enabled = false
 
 [replay_bag]
 # --rate 1 = real time; without it the bag is replayed as fast as possible
-command = "mads play -i ./bags/test_3.bag --rate 1"
+command = "mads play -i ./bags/test_3.bag --rate 2"
 after = "rerun_sink"
 enabled = false   # start it by hand (Start button) once the viewers are open
 
 
 [async_fusion]
-# this project's plugin: driver + calibrated_imu + htc -> ego_state_1
+# this project's plugin (C++, own repo ../Async_Complementary_Fusion):
+# driver + calibrated_imu + htc -> ego_state_1
 # (stop it before rebuilding: a running filter locks the .plugin, LNK1104)
-command = "mads filter plugins/async_fusion/build/Release/async_fusion.plugin -n async_fusion"
+command = "mads filter ../Async_Complementary_Fusion/build/Release/async_fusion.plugin -n async_fusion"
 after = "broker"
 tty = true
 enabled = true

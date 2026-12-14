@@ -1,7 +1,7 @@
 
 # 08 Robot Message Fields
 
-Reference of every field in the messages of the RPA De Cecco robot. One sample per topic is in the project folder `RPA_De_Cecco_MADS_Project\messages\` (`driver.json`, `ego_state.json`, `htc.json`, `calibrated_imu.json`). Observed ranges come from `bags\test_3.bag`, which holds 16569 messages over 68.2 s.
+Reference of every field in the messages of the RPA De Cecco robot. One sample per topic is in the project folder `RPA_De_Cecco_MADS_Project\messages\` (`driver.json`, `ego_state.json`, `htc.json`, `calibrated_imu.json`, and `ego_state_1.json` for the output of our filter). Observed ranges come from `bags\test_3.bag`, which holds 16569 messages over 68.2 s. A one-page map of all the messages and their fields: `messages_map.pdf` (source `messages_map.tex`).
 
 Legend: ✅ checked on the data · 📖 from the MADS source · 📄 from the course slides (`Courses Project - Compl Filtering.pdf`, slides 47–52) · ❓ my interpretation, not confirmed (ask the professor or the robot code).
 
@@ -13,6 +13,7 @@ Legend: ✅ checked on the data · 📖 from the MADS source · 📄 from the co
 | `ego_state` | state estimator on the robot | ~59 Hz | 4049 | estimated pose (x, y, θ), speeds, forces, covariance |
 | `calibrated_imu` | IMU (**not** calibrated despite the name) | ~50 Hz | 3397 | 2 accelerations + yaw rate |
 | `htc` | HTC Vive tracker | 10 Hz | 682 | tracker pose (ground truth), lighthouse poses |
+| `ego_state_1` | **our** `async_fusion` filter (not in the bag) | one per `driver`, ~124 Hz | 8440 on test_3 | fused pose, encoder–gyro chain, correction, HTC status |
 
 All topics are **flat** names, with no `/` levels. `hostname` is always `raspberrypi`.
 
@@ -150,20 +151,85 @@ Difference of the two positions, expressed in the tracker frame: `Rᵀ · (p_raw
 > [!note] Axis convention
 > Lateral x, forward y and up z make a left-handed triad. Together with the missing `acc_z`, this suggests the axes were remapped by the publisher ❓. Gravity is already removed or absent: both accelerations are ≈ 0 at rest.
 
-## 7. Cross-reference between topics
+## 7. `ego_state_1`: output of our `async_fusion` filter
 
-| Physical quantity | `driver` | `ego_state` | `calibrated_imu` | `htc` |
+Published by the `async_fusion` MADS filter (repo `../Async_Complementary_Fusion`), one message for every `driver` message (the first one excepted), so ~124 Hz with the same `dt` as the driver. It is **not** in the bag: the values below come from replaying `test_3.bag` through the plugin with the `mads.ini` settings (`fc_delta = 0.03`, `fc_p = 0.01`, `rho_function = "gauss"`). Sample: `messages\ego_state_1.json`. Symbols as in the algorithm outline (`Async_Complementary_Fusion\docs\algorithm_outline.pdf`): superscript E = encoders, EG = encoder–gyro, H = HTC, F = fused; c = correction.
+
+> [!tip] What to read
+> **`pose`** is the estimate (x, y, yaw), in the arena frame like `ego_state` and `Htracker`. Use it only once `correction.on` is `true`: before (the first ~0.25 s, until 3 consistent HTC samples) it is the encoder–gyro chain from (0, 0), and then it jumps to the arena frame (`rerun_sink.py` skips those frames).
+
+### 7.1 Top level
+
+| Field | Type | Range (test_3) | Unit | Meaning |
 | --- | --- | --- | --- | --- |
-| position x, y | – | `ego_state.x`, `.y` | – | `Htracker.pose.position[0..1]` |
-| heading | – | `ego_state.theta` (not wrapped) | – | `atan2(R[1][0], R[0][0])` |
-| forward speed | from Δ`encoders` | `ego_state.speed` | ∫ `acc_y` (drifts) | Δposition / Δt |
-| yaw rate | from Δticks R−L | `ego_state.angular_speed` | `gyro` | Δyaw / Δt |
-| uncertainty | – | `ego_state.uncertainty.*` | – | (ground truth) |
-| homogeneous matrix | – | `H` (planar) | – | `Htracker.pose.H` (3D) |
+| `pose` | object | §7.2 | – | **fused pose** x^F, y^F, δ^F: the output of the filter |
+| `chain` | object | §7.2 | – | encoder–gyro dead reckoning x^E, y^E, δ^EG, from (0, 0) at the start |
+| `correction` | object | §7.2 | – | complementary correction c = pose − chain, low-passed HTC − chain |
+| `odom` | object | §7.3 | – | encoder increments of the last step |
+| `attitude` | object | §7.3 | – | encoder–gyro attitude fusion of the last step |
+| `htc` | object | §7.4 | – | last HTC sample and what the gate did; absent until the first HTC message |
+| `t` | float | 30 589 … 30 657 | s | time of the `driver` message, seconds since midnight (from its `timestamp.$date`) |
+| `dt` | float | 0.006 … 0.013 | s | time since the previous `driver` message (Δt_k, the real step of the filter) |
+| `n_imu` | int | 0 … 1 | – | `calibrated_imu` messages received since the previous driver |
+| `n_htc` | int | 0 … 1 | – | `htc` messages received since the previous driver |
+| `timestamp`, `timecode` | | | | **copied from the `driver` message**, so a bag replay keeps the bag's time (not the PC's) |
+| `warning.process` | string | 18 frames | – | added by MADS when the plugin returns `warning`: `"HTC lost for 0.256 s: correction coasting"` (no accepted HTC sample for more than `htc.timeout` = 0.25 s) 📖 |
+| `hostname`, `agent_id` | string | | – | added by MADS (§2); `agent_id` only if set |
 
-## 8. Reading topics and fields in code
+### 7.2 `pose`, `chain`, `correction`
 
-### 8.1 Topic names and `sub_topic` 📖
+`pose = chain + correction` holds for each component (to rounding) ✅.
+
+| Field | Range (test_3, correction on) | Unit | Meaning |
+| --- | --- | --- | --- |
+| `pose.x`, `pose.y` | −1.28 … 1.70, −1.74 … 0.78 | m | fused position x^F, y^F (arena frame). Same span as `ego_state` |
+| `pose.yaw` | −1.03 … 3.41 | rad | fused heading δ^F, **not wrapped** (like `ego_state.theta`) |
+| `chain.x`, `chain.y` | −0.11 … 2.92, −2.35 … 0 | m | encoder position x^E, y^E: integrated with the fused heading, but **from the origin (0, 0)** |
+| `chain.yaw` | −0.04 … 4.41 | rad | relative heading δ^EG = Σ Δδ^EG, from 0 |
+| `correction.on` | bool | – | `false` until the HTC correction starts (3 consistent samples, ~0.25 s on test_3), then `true` |
+| `correction.x`, `.y` | −1.28 … −0.86, 0.49 … 0.79 | m | c_x, c_y: mostly the start position (the chain starts at 0), plus the slow encoder drift |
+| `correction.yaw` | −1.01 … −0.77 | rad | c_δ: start heading plus the slow drift of δ^EG |
+
+### 7.3 `odom`, `attitude` (last driver step)
+
+| Field | Range (test_3) | Unit | Meaning |
+| --- | --- | --- | --- |
+| `odom.ds` | −0.0036 … 0.0067 | m | Δs^E, displacement of the wheel midpoint |
+| `odom.d_delta` | −0.0078 … 0.0058 | rad | Δδ^E, heading increment from the encoders |
+| `attitude.d_delta_E` | = `odom.d_delta` | rad | Δδ^E |
+| `attitude.d_delta_G` | −0.0080 … 0.0057 | rad | Δδ^G, gyro increment over the step, bias removed; 0 when `gyro_ok` is false |
+| `attitude.d_delta_EG` | −0.0079 … 0.0057 | rad | Δδ^EG = w_E Δδ^E + w_G Δδ^G, the increment actually used |
+| `attitude.mu` | 0 … 1 | – | μ: maneuver index, 0 straight, 1 turning on the spot |
+| `attitude.rho` | 0 … 1 | – | ρ: motion index, 0 standing, → 1 moving |
+| `attitude.xi` | 0 … 4 | – | ξ_R = ρ [ξ_S + (ξ_T − ξ_S) μ] = σ_E/σ_G |
+| `attitude.w_gyro` | 0 … 0.94 | – | w_G = ξ²/(1 + ξ²), weight of the gyro |
+| `attitude.gyro_ok` | bool | – | a gyro increment was available (false on 1 frame of test_3: the first step) |
+
+### 7.4 `htc`
+
+| Field | Range (test_3) | Unit | Meaning |
+| --- | --- | --- | --- |
+| `htc.x`, `htc.y` | arena | m | last **received** HTC sample: `Htracker.pose.position[0..1]` |
+| `htc.yaw` | −1.05 … 3.48 | rad | its yaw atan2(R₁₀, R₀₀), **unwrapped** |
+| `htc.age` | 0 … 0.39 | s | time since the last **accepted** sample (t_k − t_acc) |
+| `htc.stale` | 18 frames `true` | – | HTC lost (`age` > `htc.timeout`): the correction is held, and the frame carries `warning` |
+| `htc.accepted` | bool | – | the last received sample passed the outlier gate |
+| `htc.n_accepted`, `n_rejected`, `n_resyncs` | 679, 3, 0 at the end | – | totals since the last reset |
+
+## 8. Cross-reference between topics
+
+| Physical quantity | `driver` | `ego_state` | `calibrated_imu` | `htc` | `ego_state_1` (ours) |
+| --- | --- | --- | --- | --- | --- |
+| position x, y | – | `ego_state.x`, `.y` | – | `Htracker.pose.position[0..1]` | `pose.x`, `.y` |
+| heading | – | `ego_state.theta` (not wrapped) | – | `atan2(R[1][0], R[0][0])` | `pose.yaw` (not wrapped) |
+| forward speed | from Δ`encoders` | `ego_state.speed` | ∫ `acc_y` (drifts) | Δposition / Δt | `odom.ds / dt` |
+| yaw rate | from Δticks R−L | `ego_state.angular_speed` | `gyro` | Δyaw / Δt | `attitude.d_delta_EG / dt` |
+| uncertainty | – | `ego_state.uncertainty.*` | – | (ground truth) | – (only `htc.stale`) |
+| homogeneous matrix | – | `H` (planar) | – | `Htracker.pose.H` (3D) | – |
+
+## 9. Reading topics and fields in code
+
+### 9.1 Topic names and `sub_topic` 📖
 
 A topic is a string. It can have levels separated by `/` (such as `signal/raw`), but the robot's topics have none. The subscription filter is `sub_topic` in the agent's `mads.ini` section:
 
@@ -180,7 +246,7 @@ A topic is a string. It can have levels separated by `/` (such as `signal/raw`),
 
 "Subfields", the nested keys of a payload such as `ego_state.uncertainty.x`, are **not** part of the topic. The receiver navigates them as nested JSON objects.
 
-### 8.2 Python
+### 9.2 Python
 
 **A. `mads python` module** (as in `scripts/rerun_sink.py`): MADS calls your function and fills the globals.
 
@@ -223,7 +289,7 @@ while True:
             p = d["Htracker"]["pose"]["position"]
 ```
 
-### 8.3 C++
+### 9.3 C++
 
 The JSON type is `nlohmann::json`. There are two cases.
 

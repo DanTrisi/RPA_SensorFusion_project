@@ -10,7 +10,10 @@ Left, one 3D view seen from above (z up):
   /world/vive/...     orange         same for the Vive tracker (htc)
   /world/odom/...     cyan           same for the encoder odometry (odom_path)
   /world/fuse_filter/...   magenta   same for the colleague's fuse_filter plugin (ego_state_2)
-  /world/async_fusion/...  red       same for the async_fusion plugin (ego_state_1)
+  /world/async_fusion/...  red       same for the async_fusion plugin (ego_state_1), drawn only
+                                     once its HTC correction is on (correction.on): before,
+                                     the pose is the encoder-gyro chain from (0, 0), and the jump
+                                     to the arena frame would show as a straight line
   /world/*/start      green square   first position received
   /legend             small 2D view under the 3D one: colour -> trajectory name
                       (Rerun 3D views have no legend)
@@ -79,13 +82,22 @@ def _fused_pose(d):
     return p["x"], p["y"], p["yaw"]
 
 
+# async_fusion publishes from the first driver, but until its HTC correction starts
+# (a few HTC samples) the pose is the encoder-gyro chain from (0, 0), not the arena
+# frame: those frames are skipped, otherwise the jump shows as a straight line
+def _correction_on(d):
+    return d.get("correction", {}).get("on", True)
+
+
 # python dictionary of topics to be drawn in the 3D view
+# optional "valid": the message is drawn only if valid(message) is true
 TRACKS = {
     "ego_state": {"name": "ego", "color": BLUE, "pose": _ego_pose},
     "htc": {"name": "vive", "color": ORANGE, "pose": _vive_pose},
     "odom_path": {"name": "odom", "color": CYAN, "pose": _odom_pose},
     "ego_state_2": {"name": "fuse_filter", "color": MAGENTA, "pose": _fused_pose},
-    "ego_state_1": {"name": "async_fusion", "color": RED, "pose": _fused_pose},
+    "ego_state_1": {"name": "async_fusion", "color": RED, "pose": _fused_pose,
+                    "valid": _correction_on},
 }
 
 # time-series plots: entity path -> (title, index of the pose component)
@@ -261,10 +273,13 @@ def deal_with_data():
     if rr is None or mads.topic not in mads.state["path"]:
         return
     d = mads.data
+    track = TRACKS[mads.topic]
+    if not track.get("valid", lambda _: True)(d):
+        return  # e.g. async_fusion before its HTC correction starts
     if "timecode" in d:  # robot time, seconds since midnight
         rr.set_time("time", duration=d["timecode"])
     try:
-        _draw_track(TRACKS[mads.topic], d)
+        _draw_track(track, d)
     except (KeyError, IndexError, TypeError):
         return  # message without the expected fields
 

@@ -1,0 +1,240 @@
+% Map of the MADS messages of the RPA De Cecco project: robot topics, MADS common fields,
+% the async_fusion filter that consumes them and its output ego_state_1.
+% Same content as messages.md (ranges from bags/test_3.bag), drawn as one page.
+% Build:  pdflatex messages_map.tex
+\documentclass[border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+% colours (same family as docs/algorithm_outline.tex)
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{gyrF}{HTML}{DDEBFA}\definecolor{gyrD}{HTML}{2F6DB5}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{egoF}{HTML}{E8EEF4}\definecolor{egoD}{HTML}{4A6C8C}
+\definecolor{fusF}{HTML}{E4DDF2}\definecolor{fusD}{HTML}{5B4A8A}
+\definecolor{madF}{HTML}{EEEEEE}\definecolor{madD}{HTML}{555555}
+\definecolor{plgF}{HTML}{FDE2DD}\definecolor{plgD}{HTML}{C0392B}
+\definecolor{useC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.6mm]},
+  every node/.style={font=\small},
+  topic/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+                inner sep=6pt, anchor=north west},
+  agent/.style={draw=#1D, fill=#1F, very thick, rounded corners=8pt, align=center,
+                inner sep=6pt, text width=70mm},
+  arr/.style={->, very thick},
+  lab/.style={font=\footnotesize, fill=white, inner sep=1.5pt, align=left},
+}
+% field name (JSON key path), verbatim-safe
+\newcommand{\F}[1]{\texttt{\detokenize{#1}}}
+% field used by async_fusion
+\newcommand{\U}[1]{\textcolor{useC}{\textbf{\texttt{\detokenize{#1}}}}}
+\newcommand{\I}{\hspace*{3mm}}
+\newcommand{\ttl}[2]{{\large\bfseries #1}\quad #2\\[4pt]}
+% field table: field | type | unit | range (test_3) | meaning
+\newenvironment{fields}[1]{\footnotesize\renewcommand{\arraystretch}{1.12}%
+  \begin{tabular}[t]{@{}>{\raggedright}p{50mm} l l >{\raggedright}p{34mm} >{\raggedright\arraybackslash}p{#1}@{}}
+  \textit{field} & \textit{type} & \textit{unit} & \textit{range (test\_3)} & \textit{meaning}\\[2pt]}
+ {\end{tabular}}
+\newcommand{\grp}[1]{\multicolumn{5}{@{}l}{\rule{0pt}{3.2ex}\textit{#1}}\\}
+\newcommand{\ok}{\textcolor{encD}{\ensuremath{\checkmark}}}
+\newcommand{\q}{\textcolor{plgD}{?}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% ------------------------------------------------------------------ title
+\node[anchor=north west, font=\LARGE\bfseries] (title) at (0,0)
+  {Message map: robot topics $\to$ \texttt{async\_fusion} $\to$ \texttt{ego\_state\_1}};
+\node[anchor=north west, align=left, text width=420mm] at ($(title.south west)+(0,-1mm)$)
+  {Every box is one MADS topic (a JSON document per message); rows are its fields, nested keys indented.
+   Ranges from \texttt{bags/test\_3.bag} (16\,569 messages, 68.2 s); \texttt{ego\_state\_1} from replaying the bag through the plugin with the \texttt{mads.ini} settings.\\
+   \U{red bold} = field read by \texttt{async\_fusion} \qquad \ok\ checked on the data \qquad \q\ interpretation, not confirmed \qquad
+   samples: \texttt{messages/<topic>.json} \qquad details: \texttt{messages/messages.md}};
+
+% ================================================================== row 1: robot topics
+% ------------------------------------------------------------------ driver
+\node[topic=enc] (drv) at (0,-3.2) {%
+  \ttl{\texttt{driver}}{motor driver (Raspberry Pi), $\sim$124 Hz, 8441 msgs}
+  \begin{fields}{62mm}
+  \U{encoders} & object & & & wheel encoders\\
+  \I\U{encoders.left} & int & ticks & 37\,317 $\to$ 104\,400 & left wheel, \textbf{cumulative} count (never resets) \ok\\
+  \I\U{encoders.right} & int & ticks & 34\,400 $\to$ 115\,900 & right wheel, cumulative \ok; 4096 ticks/rev\\
+  \F{speeds} & object & & & \\
+  \I\F{speeds.left} & int & driver units \q & $-50 \dots 88$ & left wheel speed, measured or commanded \q\\
+  \I\F{speeds.right} & int & driver units \q & $-62 \dots 103$ & right wheel speed\\
+  \F{currents} & object & & & \\
+  \I\F{currents.left} & int & A \q & $-2 \dots 2$ & left motor current, coarse (5 values)\\
+  \I\F{currents.right} & int & A \q & $-2 \dots 2$ & right motor current\\
+  \F{voltage} & float & V & 46.9 \dots 47.0 & battery voltage (48 V pack)\\
+  \F{issue} & string & & \texttt{"no issue"} & driver fault / status\\
+  \F{temperature MCU} & int & \textdegree C & 39 \dots 40 & driver MCU (key with a space)\\
+  \F{temperature motor 1} & int & \textdegree C & 35 \dots 36 & motor 1\\
+  \F{temperature motor 2} & int & \textdegree C & 35 \dots 36 & motor 2\\
+  \grp{common (MADS)}
+  \F{timecode} & float & s & & robot time since midnight, 0.05 s grid\\
+  \U{timestamp.$date} & ISO string & ms & & publication time; \texttt{async\_fusion}: $t_k$ and $\Delta t_k$, copied to the output\\
+  \end{fields}};
+
+% ------------------------------------------------------------------ calibrated_imu
+\node[topic=gyr] (imu) at ($(drv.north east)+(10mm,0)$) {%
+  \ttl{\texttt{calibrated\_imu}}{IMU (Sense HAT LSM9DS1), $\sim$50 Hz, 3397 msgs}
+  \begin{fields}{62mm}
+  \F{acc_x} & float & m/s$^2$ & $-0.99 \dots 1.12$ & \textbf{lateral}, positive to the left \ok\\
+  \F{acc_y} & float & m/s$^2$ & $-1.57 \dots 0.84$ & \textbf{longitudinal} (direction of travel) \ok\\
+  \U{gyro} & float & rad/s & $-0.93 \dots 0.66$ & yaw rate $\omega_G$, CCW positive, walker frame; = \texttt{ego\_state.angular\_speed} \ok\\
+  \grp{common (MADS)}
+  \F{timecode} & float & s & & robot time, 0.05 s grid\\
+  \U{timestamp.$date} & ISO string & ms & & sample time $t_j$ of the gyro\\
+  \end{fields}\\[6pt]
+  \footnotesize\textbf{Not calibrated} despite the name: raw data, bias at rest $\approx 4\cdot10^{-4}$ rad/s \ok\\
+  \footnotesize no \texttt{acc\_z}: axes remapped by the publisher \q; gravity removed or absent};
+
+% ------------------------------------------------------------------ ego_state
+\node[topic=ego] (ego) at ($(imu.south west)+(0,-10mm)$) {%
+  \ttl{\texttt{ego\_state}}{state estimator on the robot, $\sim$59 Hz, 4049 msgs \ (reference only)}
+  \begin{fields}{62mm}
+  \F{H} & 4$\times$4 & m & & planar homogeneous transform of $(x, y, \theta)$ \ok\\
+  \F{ego_state} & object & & & the state\\
+  \I\F{ego_state.x} & float & m & $-1.28 \dots 1.65$ & position x, arena frame\\
+  \I\F{ego_state.y} & float & m & $-1.73 \dots 0.78$ & position y\\
+  \I\F{ego_state.theta} & float & rad & $-1.03 \dots 3.43$ & heading, \textbf{not wrapped} \ok\\
+  \I\F{ego_state.speed} & float & m/s & $-0.32 \dots 0.71$ & longitudinal speed\\
+  \I\F{ego_state.angular_speed} & float & rad/s & $-0.84 \dots 0.62$ & yaw rate (= \texttt{gyro}) \ok\\
+  \I\F{ego_state.acceleration} & float & m/s$^2$ & $-0.89 \dots 0.67$ & longitudinal acceleration\\
+  \I\F{ego_state.angular_acceleration} & float & rad/s$^2$ & $-1.02 \dots 0.81$ & yaw acceleration\\
+  \I\F{ego_state.space_linear} & float & m & $0 \to 9.17$ & distance travelled \q\\
+  \I\F{ego_state.F_x}, \F{T} & float & N, N$\cdot$m \q & & force, yaw torque \q\\
+  \I\F{ego_state.time_interval} & float & s & 0, 0.1, 0.15 & time since the last update \q\\
+  \I\F{encoder_*}, \F{k_*_ref} & float & & always 0 & unused in this bag\\
+  \I\F{ego_state.uncertainty} & object & & & \textbf{standard deviations} \ok\\
+  \I\I\F{.x}, \F{.y}, \F{.theta} & float & m, m, rad & $\sim$0.003 & $\sigma_x$, $\sigma_y$, $\sigma_\theta$\\
+  \I\I\F{.xy_covariance} & float & m$^2$ & & $\sigma_{xy}$\\
+  \I\I\F{.xy_correlation} & float & & & $\sigma_{xy} / (\sigma_x \sigma_y)$\\
+  \F{slipping_detection} & bool & & always false & wheel-slip flag\\
+  \grp{common (MADS)}
+  \F{timecode}, \F{timestamp.$date} & & & & as in \texttt{driver}\\
+  \end{fields}};
+
+% ------------------------------------------------------------------ htc
+\node[topic=htc] (htc) at ($(imu.north east)+(10mm,0)$) {%
+  \ttl{\texttt{htc}}{HTC Vive tracker (ground truth), 10 Hz, 682 msgs}
+  \begin{fields}{66mm}
+  \F{Htracker} & object & & & \textbf{wheel midpoint}, arena frame (HTC RF at the room centre). \textbf{Use this}\\
+  \I\F{Htracker.pose} & object & & & \\
+  \I\I\U{pose.position} & [x, y, z] & m & & \U{[0]}, \U{[1]}: $x^H$, $y^H$; z $\approx -0.45$ \q\\
+  \I\I\U{pose.R} & 3$\times$3 & & & rotation (rows); yaw $= \operatorname{atan2}(\U{R[1][0]}, \U{R[0][0]})$, then unwrap \ok\\
+  \I\I\F{pose.H} & 4$\times$4 & m & & \texttt{R} and \texttt{position} in one matrix\\
+  \I\I\F{pose.attitude} & [3] & rad & & Euler angles \q: \textbf{do not use \texttt{[2]} as yaw} (off by up to $\pi$) \ok\\
+  \F{Htracker_raw} & object & & & the \textbf{tracker itself}: same \texttt{R}, position shifted by a rigid lever arm $\approx$ [0.67, 0.32, 0] m \ok\\
+  \F{n_lighthouses} & int & & 3 \dots 4 & base stations seen\\
+  \F{LH0} \dots \F{LH3} & object & & 7 msgs only & lighthouse poses (\texttt{pose} as above), check \texttt{"LH0" in d}\\
+  \grp{common (MADS)}
+  \F{timecode} & float & s & & robot time\\
+  \U{timestamp.$date} & ISO string & ms & & sample time $t_H$ (the innovation is taken there)\\
+  \end{fields}};
+
+% ------------------------------------------------------------------ MADS common fields
+\node[topic=mad] (mad) at ($(htc.south west)+(0,-10mm)$) {%
+  \ttl{Common fields}{added by every MADS agent on publish (\texttt{agent.cpp})}
+  \begin{fields}{66mm}
+  \F{timecode} & float & s & & seconds since midnight on a 1/\texttt{timecode\_fps} grid (0.05 s on the robot): several messages share it. Kept if already in the payload\\
+  \F{timestamp.$date} & ISO string & ms & & wall-clock time of publication (MongoDB \texttt{\$date} wrapper); finer than \texttt{timecode}\\
+  \F{hostname} & string & & \texttt{raspberrypi} & machine of the agent\\
+  \F{agent_id} & string & & \texttt{""} & instance id (\texttt{-i})\\
+  \F{warning.process} & string & & & added by \texttt{mads filter} when \texttt{process()} returns \texttt{warning}\\
+  \end{fields}\\[6pt]
+  \footnotesize All topics are flat names (no \texttt{/}); \texttt{sub\_topic} entries match as \textbf{byte prefixes}: compare the exact topic in code.};
+
+% ================================================================== row 2: agents
+\coordinate (rowB) at ($(ego.south)+(0,-26mm)$);
+\node[agent=plg, anchor=north] (af) at (rowB -| imu.south) {%
+  {\large\bfseries \texttt{async\_fusion}} \ (MADS filter, \texttt{../Async\_Complementary\_Fusion})\\[3pt]
+  \footnotesize one step per \texttt{driver} message; \texttt{calibrated\_imu} and \texttt{htc} update internal state\\
+  encoders + gyro $\to$ chain; HTC $\to$ low-passed correction\\
+  \texttt{sub\_topic = [driver, calibrated\_imu, htc]}};
+\node[agent=fus, anchor=north west] (ff) at ($(af.north east)+(25mm,0)$) {%
+  {\bfseries \texttt{fuse\_filter}} \ (colleague's plugin)\\ \footnotesize same inputs $\to$ \texttt{ego\_state\_2}\\
+  \footnotesize same \texttt{pose.\{x, y, yaw\}} layout};
+\node[agent=ego, anchor=north west] (rs) at ($(ff.north east)+(25mm,0)$) {%
+  {\bfseries \texttt{rerun\_sink}} \ (\texttt{scripts/rerun\_sink.py})\\ \footnotesize draws \texttt{ego\_state} (blue), \texttt{ego\_state\_1} (red),\\
+  \texttt{ego\_state\_2} (magenta); skips \texttt{ego\_state\_1} until \texttt{correction.on}};
+
+% ================================================================== row 3: ego_state_1
+\node[topic=fus, anchor=north] (out) at ($(af.south)+(0,-24mm)$) {%
+  \ttl{\texttt{ego\_state\_1}}{output of \texttt{async\_fusion}: one per \texttt{driver} message ($\sim$124 Hz)}
+  {\footnotesize 8440 frames on test\_3; sample \texttt{messages/ego\_state\_1.json}}\\[4pt]
+  \begin{fields}{90mm}
+  \grp{estimate}
+  \F{pose} & object & & & \textbf{fused pose} (the output); arena frame like \texttt{ego\_state}\\
+  \I\F{pose.x}, \F{pose.y} & float & m & $-1.28 \dots 1.70$, $-1.74 \dots 0.78$ & $x^F$, $y^F$\\
+  \I\F{pose.yaw} & float & rad & $-1.03 \dots 3.41$ & $\delta^F$, \textbf{not wrapped}\\
+  \F{chain} & object & & & encoder--gyro dead reckoning, \textbf{from (0, 0)}\\
+  \I\F{chain.x}, \F{chain.y} & float & m & $-0.11 \dots 2.92$, $-2.35 \dots 0$ & $x^E$, $y^E$ (integrated with the fused heading)\\
+  \I\F{chain.yaw} & float & rad & $-0.04 \dots 4.41$ & $\delta^{EG}$, from 0\\
+  \F{correction} & object & & & $c = H^{LP}\{\text{HTC} - \text{chain}\}$; \ \texttt{pose = chain + correction} \ok\\
+  \I\F{correction.on} & bool & & false $\sim$0.25 s & \textbf{false} until 3 consistent HTC samples: then \texttt{pose} is the chain from (0, 0)\\
+  \I\F{correction.x}, \F{.y} & float & m & $-1.28 \dots -0.86$, $0.49 \dots 0.79$ & $c_x$, $c_y$: start position + slow drift\\
+  \I\F{correction.yaw} & float & rad & $-1.01 \dots -0.77$ & $c_\delta$: start heading + slow drift\\
+  \grp{last driver step}
+  \F{odom.ds} & float & m & $-0.0036 \dots 0.0067$ & $\Delta s^E$, midpoint displacement\\
+  \F{odom.d_delta} & float & rad & $-0.0078 \dots 0.0058$ & $\Delta\delta^E$, from the encoders\\
+  \grp{encoder--gyro attitude fusion}
+  \F{attitude.d_delta_E} & float & rad & = \texttt{odom.d\_delta} & $\Delta\delta^E$\\
+  \F{attitude.d_delta_G} & float & rad & $-0.0080 \dots 0.0057$ & $\Delta\delta^G$, gyro over the step, bias removed (0 if no gyro)\\
+  \F{attitude.d_delta_EG} & float & rad & $-0.0079 \dots 0.0057$ & $\Delta\delta^{EG} = w_E \Delta\delta^E + w_G \Delta\delta^G$ (used)\\
+  \F{attitude.mu} & float & & $0 \dots 1$ & $\mu$: 0 straight, 1 turning on the spot\\
+  \F{attitude.rho} & float & & $0 \dots 1$ & $\rho$: 0 standing, $\to 1$ moving\\
+  \F{attitude.xi} & float & & $0 \dots 4$ & $\xi_R = \sigma_E / \sigma_G$\\
+  \F{attitude.w_gyro} & float & & $0 \dots 0.94$ & $w_G = \xi_R^2/(1 + \xi_R^2)$\\
+  \F{attitude.gyro_ok} & bool & & 1 frame false & gyro increment available\\
+  \grp{HTC status (absent until the first \texttt{htc} message)}
+  \F{htc.x}, \F{htc.y} & float & m & arena & last \textbf{received} sample $x^H$, $y^H$\\
+  \F{htc.yaw} & float & rad & $-1.05 \dots 3.48$ & $\delta^H$, \textbf{unwrapped}\\
+  \F{htc.age} & float & s & $0 \dots 0.39$ & since the last \textbf{accepted} sample, $t_k - t_{\text{acc}}$\\
+  \F{htc.stale} & bool & & 18 frames true & HTC lost ($> 0.25$ s): correction held, \texttt{warning}\\
+  \F{htc.accepted} & bool & & & last sample passed the outlier gate\\
+  \F{htc.n_accepted}, \F{n_rejected}, \F{n_resyncs} & int & & 679, 3, 0 & totals since the last reset\\
+  \grp{time and counters}
+  \F{t}, \F{dt} & float & s & $\Delta t$: 0.006 \dots 0.013 & $t_k$ (from the driver \texttt{\$date}), $\Delta t_k$\\
+  \F{n_imu}, \F{n_htc} & int & & $0 \dots 1$ & messages since the previous driver\\
+  \F{timestamp}, \F{timecode} & & & & \textbf{copied from the \texttt{driver} message} (bag time)\\
+  \F{warning.process} & string & & 18 frames & \texttt{"HTC lost for \dots\ s: correction coasting"} (MADS)\\
+  \F{hostname}, \F{agent_id} & string & & & added by MADS\\
+  \end{fields}};
+
+% ================================================================== arrows
+% gaps between the three columns of topic boxes, and a level between topics and agents
+\coordinate (g1) at ($(imu.west)+(-5mm,0)$);
+\coordinate (g2) at ($(htc.west)+(-5mm,0)$);
+\coordinate (yA) at ($(ego.south)+(0,-8mm)$);
+\coordinate (yB) at ($(ego.south)+(0,-16mm)$);
+% driver -> async_fusion
+\draw[arr, encD] (drv.south) |- (af.west)
+  node[pos=0.3, lab, right] {\U{encoders.left}, \U{encoders.right}\\ \U{timestamp.$date} $\to t_k,\ \Delta t_k$\\
+                              \F{timestamp}, \F{timecode} copied to the output};
+% calibrated_imu -> async_fusion (down the gap left of the middle column)
+\draw[arr, gyrD] ([yshift=-8mm]imu.north west) -- ([yshift=-8mm]imu.north west -| g1) -- (g1 |- yA)
+  -- ([xshift=-20mm]af.north |- yA) -- ([xshift=-20mm]af.north)
+  node[pos=0.5, lab, left] {\U{gyro} $\to \omega_{G,j}$\\ \U{timestamp.$date} $\to t_j$};
+% htc -> async_fusion (down the gap left of the right column)
+\draw[arr, htcD] ([yshift=-8mm]htc.north west) -- ([yshift=-8mm]htc.north west -| g2) -- (g2 |- yB)
+  -- ([xshift=20mm]af.north |- yB) -- ([xshift=20mm]af.north)
+  node[pos=0.5, lab, right] {\U{Htracker.pose.position[0..1]} $\to x^H, y^H$\\
+                              \U{Htracker.pose.R[0][0]}, \U{R[1][0]} $\to \delta^H$\\
+                              \U{timestamp.$date} $\to t_H$};
+% async_fusion -> ego_state_1
+\draw[arr, fusD] (af.south) -- (out.north) node[midway, lab, right] {publish \texttt{ego\_state\_1} (one per \texttt{driver})};
+% comparison: ego_state, ego_state_1, ego_state_2 -> rerun_sink
+\draw[arr, egoD, dashed] ([xshift=40mm]ego.south) -- ([xshift=40mm]ego.south |- yA) -| ([xshift=-15mm]rs.north)
+  node[pos=0.25, lab, above] {\F{ego_state.x}, \F{.y}, \F{.theta} (reference)};
+\draw[arr, fusD, dashed] (ff.east) -- (rs.west) node[midway, lab, above] {\texttt{ego\_state\_2}};
+\draw[arr, fusD, dashed] ([yshift=-15mm]out.north east) -| (rs.south)
+  node[pos=0.25, lab, above] {\F{pose.x}, \F{.y}, \F{.yaw}, \F{correction.on}};
+
+\end{tikzpicture}
+\end{document}
