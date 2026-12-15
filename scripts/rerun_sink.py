@@ -15,6 +15,10 @@ Left, one 3D view seen from above (z up):
                                      the pose is the encoder-gyro chain from (0, 0), and the jump
                                      to the arena frame would show as a straight line
   /world/*/start      green square   first position received
+  /world/arena/lighthouses  grey points  the 4 Vive base stations LH0..LH3, from the first
+                      htc message that carries them (few messages do: needs "htc" in sub_topic)
+  /world/arena/coverage     grey line    polygon through the lighthouses: area covered by tracking
+  /world/arena/room         dark line    room walls, only if `room` is set in mads.ini
   /legend             small 2D view under the 3D one: colour -> trajectory name
                       (Rerun 3D views have no legend)
 Right, three time-series plots over a moving window of `window` seconds, with
@@ -33,6 +37,8 @@ Section [rerun_sink] in mads.ini:
   window       = 10        width of the moving window of the plots [s]
   arrow_length = 0.3       heading arrow length [m]
   output       = ""        "" -> spawn the viewer; "file.rrd" -> save to file instead
+  show_vive    = true      false: "htc" is read only for the lighthouses, no orange track
+  room         = {x = [-3, 3], y = [-3, 3]}   optional: room walls [m], arena frame
 
 Why rerun_venv: `mads python` uses the PC's Python and puts a venv at the END
 of sys.path, so a rerun-sdk installed system-wide would win over the venv one.
@@ -196,6 +202,40 @@ def _log_legend(LEGEND):
 
 
 # MADS function imported by the mads python plugin
+GREY, DARK = [150, 150, 150], [60, 60, 60]
+
+
+def _draw_arena(d):
+    """Lighthouses LH0..LH3 of an htc message and the polygon through them (static)."""
+    lh = {k: d[k]["pose"]["position"] for k in sorted(d) if k.startswith("LH") and k[2:].isdigit()}
+    if len(lh) < 3:
+        return False
+    pts = [[p[0], p[1], 0.0] for p in lh.values()]
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    ring = sorted(pts, key=lambda p: math.atan2(p[1] - cy, p[0] - cx))  # convex order
+    rr.log(
+        "/world/arena/lighthouses",
+        rr.Points3D(pts, colors=[GREY], radii=0.08, labels=list(lh)),
+        static=True,
+    )
+    rr.log(
+        "/world/arena/coverage",
+        rr.LineStrips3D([ring + ring[:1]], colors=[GREY], radii=0.008),
+        static=True,
+    )
+    print(f"[rerun_sink] arena: {len(lh)} lighthouses " +
+          ", ".join(f"{k} ({p[0]:.2f}, {p[1]:.2f})" for k, p in lh.items()), flush=True)
+    return True
+
+
+def _draw_room(room):
+    """Room walls from mads.ini: room = {x = [xmin, xmax], y = [ymin, ymax]} [m]."""
+    (x0, x1), (y0, y1) = room["x"], room["y"]
+    corners = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0], [x0, y0, 0.0]]
+    rr.log("/world/arena/room", rr.LineStrips3D([corners], colors=[DARK], radii=0.02), static=True)
+
+
 def setup():
     global rr
     p = mads.params
@@ -205,6 +245,9 @@ def setup():
     s["arrow"] = float(p.get("arrow_length", 0.3))
     # only the tracks of the topics in sub_topic get a legend entry and a plot line
     active = [t for t in TRACKS if t in p.get("sub_topic", list(TRACKS))] or list(TRACKS)
+    if not p.get("show_vive", True) and "htc" in active:
+        active.remove("htc")  # htc subscribed only for the lighthouses
+    s["arena"] = False
     s["path"] = {t: [] for t in active}
     s["count"] = 0
     blueprint = _blueprint(float(p.get("window", 10)), _legend(active))
@@ -222,6 +265,11 @@ def setup():
     # x, y on the ground, z up: the 3D grid lies on the XY plane
     rr.log("/world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
     _log_legend(_legend(active))
+    if "room" in p:
+        try:
+            _draw_room(p["room"])
+        except (KeyError, TypeError, ValueError):
+            print("[rerun_sink] room: expected {x = [xmin, xmax], y = [ymin, ymax]}", flush=True)
     # name and colour of every line of the plots, once (same colour as the track)
     for path in PLOTS:
         for t in (TRACKS[k] for k in active):
@@ -270,9 +318,16 @@ def _draw_track(track, d):
 
 
 def deal_with_data():
-    if rr is None or mads.topic not in mads.state["path"]:
+    if rr is None:
         return
     d = mads.data
+    if mads.topic == "htc" and not mads.state["arena"] and "LH0" in d:
+        try:
+            mads.state["arena"] = _draw_arena(d)
+        except (KeyError, IndexError, TypeError):
+            pass
+    if mads.topic not in mads.state["path"]:
+        return
     track = TRACKS[mads.topic]
     if not track.get("valid", lambda _: True)(d):
         return  # e.g. async_fusion before its HTC correction starts

@@ -87,7 +87,7 @@ enabled = false
 
 [replay_bag]
 # --rate 1 = real time; without it the bag is replayed as fast as possible
-command = "mads play -i ./bags/test_3.bag --rate 2"
+command = "mads play -i ./bags/walls.bag --rate 2"
 after = "rerun_sink"
 enabled = false   # start it by hand (Start button) once the viewers are open
 
