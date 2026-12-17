@@ -139,7 +139,7 @@ Difference of the two positions, expressed in the tracker frame: `Rᵀ · (p_raw
 - Constant over the whole `test_3.bag`: [0.670, 0.31742] m to 1e-7 m over 682 messages ✅, so it is a value hardcoded on the robot, not a measurement
 
 > [!warning] The hardcoded lever arm is wrong (calibration of December 2026)
-> In a spin on the spot the wheel midpoint must stay still. With `[0.670, 0.317]` the `Htracker` point circles with 16.5 cm RMS radius; with the fitted **d = [0.5285, 0.3960] m** it stays still within 3.4 cm (the HTC noise). The tracker is also mounted **α = 6.68° (0.1166 rad)** off the driving direction: robot heading = tracker yaw + α. Wheel midpoint: `p = p_raw − R · [d_x, d_y, 0]ᵀ`, from `Htracker_raw`. In the robot frame (x forward, y left) d is ≈ [0.571, 0.332] m (checkable with a tape). Details: `Parameters Calibration/calibration_report.pdf`. `async_fusion` uses `htc.lever_arm` and `htc.yaw_offset`; `rerun_sink.py` uses `htc_lever_arm` and `htc_yaw_offset`.
+> In a spin on the spot the wheel midpoint must stay still. With `[0.670, 0.317]` the `Htracker` point circles with 16.5 cm RMS radius; with the fitted **d = [0.5285, 0.3960] m** it stays still within 3.4 cm (the HTC noise). The tracker is also mounted **α = 6.68° (0.1166 rad)** off the driving direction: robot heading = tracker yaw + α. Wheel midpoint: `p = p_raw − R · [d_x, d_y, 0]ᵀ`, from `Htracker_raw`. In the robot frame (x forward, y left) d is ≈ [0.571, 0.332] m (checkable with a tape). Details: `Robot Parameters Calibration/calibration_report.pdf`. `async_fusion` uses `htc.lever_arm` and `htc.yaw_offset`; `rerun_sink.py` uses `htc_lever_arm` and `htc_yaw_offset`.
 
 ## 6. `calibrated_imu`: inertial sensor
 
@@ -151,7 +151,7 @@ Difference of the two positions, expressed in the tracker frame: `Rᵀ · (p_raw
 
 > [!warning] Not calibrated
 > Despite the topic name, the IMU data are said to be raw, so the filter should estimate or reject a gyro zero-rate bias. On `test_3.bag` the bias at rest is small: mean gyro ≈ 4e-4 rad/s over the first 1.5 s, while the encoders do not move ✅. The 0.255 rad/s in `calibrated_imu.json` is a sample taken while turning, not a bias.
-> In the bags of 15 December 2026 the bias is instead **−0.0424 rad/s** (stable across the three bags, −0.040 … −0.043) and the scale is **1.030** (ω_m = k·ω + b, calibrated against the HTC, `Parameters Calibration/`). The bias changes between sessions: estimate it in every session, e.g. from a few seconds at standstill.
+> In the bags of 15 December 2026 the bias is instead **−0.0424 rad/s** (stable across the three bags, −0.040 … −0.043) and the scale is **1.030** (ω_m = k·ω + b, calibrated against the HTC, `Robot Parameters Calibration/`). These values hold only for that session: in the other bags the bias at standstill is −0.0023 … +0.0006 rad/s (sign changes) and the scale ≈ 1, so `mads.ini` keeps the nominal bias 0 and scale 1.
 
 > [!note] Axis convention
 > Lateral x, forward y and up z make a left-handed triad. Together with the missing `acc_z`, this suggests the axes were remapped by the publisher ❓. Gravity is already removed or absent: both accelerations are ≈ 0 at rest.

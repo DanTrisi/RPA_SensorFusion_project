@@ -1,0 +1,135 @@
+% Calibration overview: the 'In short' block of every step (1, 2, 3, 4, 4b, 5) on one board.
+% Steps 1-3 text is taken from step1-3_board.tex; numbers from calibration_output.txt and alpha_circle_output.txt.
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration of the robot: all steps at a glance};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$)
+  {Three bags of 15/12/2026: \textbf{straight} (\texttt{giro\_15\_15}), \textbf{spin} (\texttt{giro\_-15\_15}), \textbf{circle} (\texttt{giro\_0\_15}).
+  Code: \texttt{scripts/calibrate\_odometry.py} (steps 1--5), \texttt{scripts/check\_alpha\_circle.py} (step 4b). Every step is \textbf{one}
+  least-squares fit (step 4: one angle difference); the 95\% intervals come from a moving-block bootstrap (B = 1000, blocks of 2 s, seed 0)
+  that repeats all steps on each resample. Arrows: what a step takes from another one. Steps without an incoming arrow need nothing from the others.};
+
+% =============================================================== row 1
+\node[box=gn, text width=130mm, line width=1.6pt] (s1) at ($(sub.south west)+(0,-8mm)$) {\ttl{Step 1: $P = r_R/b$, $Q = r_L/b$ from the HTC yaw}
+  \footnotesize Data: \textbf{all 3 bags} \quad full board: \texttt{step1\_board.pdf}\\[-2pt]
+  \begin{minipage}[t]{130mm}\raggedright\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\leftmargin}{12pt}
+    \item Use \textbf{three bags} (straight, spin, circle). From the HTC take \textbf{only the yaw} $\psi$; from the driver the tick counts $n_R$, $n_L$. No positions, no lever arm.
+    \item Clean and align: drop HTC samples with $<4$ lighthouses, unwrap $\psi$, read $n_R$, $n_L$ at each HTC time. 2461 samples in all.
+    \item Model: the heading changes by $P\,c\,n_R - Q\,c\,n_L$, so $\psi_i = P\,(c\,n_{R,i}) + Q\,(-c\,n_{L,i}) + a_j$: \textbf{linear} in $P$ and $Q$. $a_j$ is the unknown start heading of bag $j$ (one per bag, thrown away).
+    \item \textbf{One least-squares regression} on all 2461 rows, 5 unknowns $(P, Q, a_1, a_2, a_3)$. The straight run alone cannot tell $P$ from $Q$; the spin and the circle can.
+    \item Bootstrap (1000 resamples of 2 s blocks) only for the 95\% intervals; the estimate is the one regression.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $P = r_R/b = 0.09821$, \ $Q = r_L/b = 0.09870$ \ ($P/Q = 0.995$: the right wheel is 0.5\% smaller).\end{minipage}};
+\node[box=gn, text width=130mm, line width=1.6pt] (s2) at ($(s1.north east)+(8mm,0)$) {\ttl{Step 2: wheel base $b$ and radii from the straight run}
+  \footnotesize Data: \textbf{straight} \quad full board: \texttt{step2\_board.pdf}\\[-2pt]
+  \begin{minipage}[t]{130mm}\raggedright\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\leftmargin}{12pt}
+    \item Take $P$ and $Q$ from step 1 and use \textbf{only the straight-run bag}.
+    \item Keep only the samples in motion: the first 6 s, robot still, are dropped. 356 HTC samples are left.
+    \item Find the line of the path: the tracker positions lie almost on a line; \textbf{PCA} gives its direction $\mathbf u$.
+    \item Distance according to the HTC: project each position on the line; $s_i$ is the distance travelled, about 5 m in all.
+    \item Distance according to the encoders, up to $b$: with $P$, $Q$ known the midpoint has travelled $b\,x_i$, with $x_i = \tfrac c2\,(P\,n_{R,i} + Q\,n_{L,i})$.
+    \item \textbf{Linear regression} $s_i = b\,x_i + a$: a straight line of $s$ against $x$; the slope is $b$, the intercept $a$ is only the starting point and is thrown away.
+    \item Radii: $r_R = P\,b$ and $r_L = Q\,b$. Bootstrap (1000 resamples) for the 95\% intervals.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $b = 0.8999$ m, \ $r_R = 0.08838$ m, \ $r_L = 0.08882$ m \ (mean $0.0886$ m, the value in \texttt{async\_fusion}).\end{minipage}};
+\node[box=gn, text width=130mm, line width=1.6pt] (s3) at ($(s2.north east)+(8mm,0)$) {\ttl{Step 3: HTC lever arm $\mathbf d$ from the spin}
+  \footnotesize Data: \textbf{spin} \quad full board: \texttt{step3\_board.pdf}\\[-2pt]
+  \begin{minipage}[t]{130mm}\raggedright\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\leftmargin}{12pt}
+    \item Use \textbf{only the spin bag} (wheels at opposite speeds) and \textbf{only the HTC}: tracker position $\mathbf p_{\mathrm{raw}}$ and rotation $R$ from \texttt{Htracker\_raw}. No encoders, no $P$, $Q$, $b$.
+    \item Keep the samples with $\ge 4$ lighthouses inside the driver time span: 1093 samples, 5.6 turns.
+    \item Idea: the wheel midpoint stands still at $\mathbf p_0$ and the tracker goes round it on a circle; the lever arm $\mathbf d$ is fixed in the tracker frame.
+    \item Model: $\mathbf p_{\mathrm{raw},i} = \mathbf p_0 + R_i\,\mathbf d$, two equations per sample, \textbf{linear} in the 4 unknowns $(\mathbf p_0, \mathbf d)$.
+    \item \textbf{One least-squares regression} on 2186 equations; $\mathbf p_0$ is thrown away, $\mathbf d$ is the result.
+    \item Bootstrap (1000 resamples of 2 s blocks) only for the 95\% intervals.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $\mathbf d = [0.5285,\ 0.3960]$ m ($\pm 2.5$ mm); the robot's hardcoded $\mathbf d_0 = [0.670,\ 0.317]$ is 16 cm off.\end{minipage}};
+\node[row, fit=(s1)(s2)(s3)] (r1) {};
+
+% =============================================================== row 2
+\node[box=gn, text width=130mm, line width=1.6pt] (s5) at ($(r1.south west)+(0,-16mm)$) {\ttl{Step 5: gyro scale $k$ and bias $\beta$}
+  \footnotesize Data: \textbf{all 3 bags}\\[-2pt]
+  \begin{minipage}[t]{130mm}\raggedright\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\leftmargin}{12pt}
+    \item Use \textbf{all three bags}: the gyro rate of \texttt{calibrated\_imu} (raw despite the name), integrated in time to $G(t)$ and read at the HTC times; the HTC yaw $\psi$ is the reference.
+    \item Model $\omega_m = k\,\omega + \beta$, integrated: $G_i = k\,\psi_i + \beta\,(t_i - t_{0,j}) + g_j$, \textbf{linear} in $k$, $\beta$ and one intercept $g_j$ per bag (thrown away).
+    \item \textbf{One least-squares regression} on all 2461 rows. $k$ and $\beta$ separate only because the bags turn at different rates (0, 0.14, 0.32 rad/s).
+    \item Check: $\beta$ fitted on each bag alone with $k$ fixed: $-0.0396$, $-0.0422$, $-0.0428$ rad/s.
+    \item Bootstrap (1000 resamples of 2 s blocks) for the 95\% intervals.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $k = 1.0297$ $[1.0257,\ 1.0335]$, \ $\beta = -0.0424$ rad/s $[-0.0435,\ -0.0411]$, \textbf{only in the \texttt{giro\_*} session}. Other bags, at rest: $\beta$ from $-0.0023$ to $+0.0006$ (sign changes), $k \approx 1$: not compensable with a fixed value $\Rightarrow$ \texttt{mads.ini} uses $\beta = 0$, $k = 1$.\end{minipage}};
+\node[box=gn, text width=130mm, line width=1.6pt] (s4) at ($(s5.north east)+(8mm,0)$) {\ttl{Step 4: HTC mounting yaw $\alpha$ from the straight run}
+  \footnotesize Data: \textbf{straight}\\[-2pt]
+  \begin{minipage}[t]{130mm}\raggedright\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\leftmargin}{12pt}
+    \item Use the \textbf{straight-run bag} again: the same 356 moving samples and the same PCA line $\mathbf u$ as step 2.
+    \item The robot drives along the line, so its heading is the line direction $\operatorname{atan2}(u_y, u_x)$.
+    \item The HTC yaw $\psi$ is the direction of the tracker's $x$ axis, and $\theta = \psi + \alpha$.
+    \item So $\alpha$ = line direction $-$ mean of $\psi$ (circular mean). \textbf{No regression}: one difference of two angles.
+    \item Bootstrap (1000 resamples of 2 s blocks) for the 95\% interval.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $\alpha_S = 6.20^\circ$, 95\% CI $[5.48^\circ,\ 7.22^\circ]$.\end{minipage}};
+\node[box=gn, text width=130mm, line width=1.6pt] (s4b) at ($(s4.north east)+(8mm,0)$) {\ttl{Step 4b: $\alpha$ again, from the circle (ICR)}
+  \footnotesize Data: \textbf{circle}\\[-2pt]
+  \begin{minipage}[t]{130mm}\raggedright\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\leftmargin}{12pt}
+    \item Use the \textbf{circle bag} (\texttt{giro\_0\_15}) and only the HTC ($\mathbf p_{\mathrm{raw}}$, $R$), as in step 3.
+    \item The left wheel turns slowly at a constant ratio $q = s_L/s_R = 0.136$, so the robot turns about a \textbf{fixed point, the ICR}, on the wheel axis $\rho = \tfrac b2\tfrac{1+q}{1-q} = 0.59$ m left of the midpoint.
+    \item Same model as step 3 with the ICR in place of the midpoint: $\mathbf p_{\mathrm{raw},i} = \mathbf c + R_i\,\mathbf d_C$, \textbf{same linear fit} $\Rightarrow \mathbf d_C$.
+    \item With $\mathbf d$ from step 3: $\mathbf d - \mathbf d_C = \rho\,[-\sin\alpha,\ \cos\alpha]$ (midpoint $\to$ ICR, along the robot $y$ axis) gives $\alpha$ and $\rho$.
+    \item Combine with step 4 (independent bag and principle, they differ by 1.5$\sigma$): \textbf{inverse-variance mean}.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $\alpha_C = 7.11^\circ$ $[6.27^\circ,\ 7.94^\circ]$, $\rho = 0.606$ m (encoders 0.592). \textbf{Combined} $\alpha = 6.68^\circ \pm 0.30^\circ = 0.1166$ rad.\end{minipage}};
+
+\node[row, fit=(s4)(s4b)(s5)] (r2) {};
+\draw[arr] (s1.north east) ++(0,-25mm) -- node[lab]{$P, Q$} ++(8mm,0);
+\draw[arr] (s2.south) -- node[lab]{line $\mathbf u$,\\moving samples} (s2.south |- s4.north);
+\draw[arr] (s3.south) -- node[lab]{$\mathbf d$} (s3.south |- s4b.north);
+\draw[arr] (s4.north east |- s4b.north west) ++(0,-25mm) -- node[lab]{$\alpha_S$} ++(8mm,0);
+
+% =============================================================== values in use
+\node[box=use, text width=406mm] (use) at ($(r2.south west)+(0,-12mm)$) {\ttl{Values in use (\texttt{mads.ini})}
+  \footnotesize\renewcommand{\arraystretch}{1.2}
+  \begin{tabular}{@{}l l l l l@{}}
+  \toprule
+  parameter & value & step & \texttt{[async\_fusion]} (our plugin) & other sections \\
+  \midrule
+  $r_R$, $r_L$ & 0.08838, 0.08882 m & 1 + 2 & \ini{wheel\_radius = 0.0886} (the mean; heading gain exact, wheel mismatch lost) & \ini{[odometry\_to\_path\_filter] wheel\_radius\_right/left}; \ini{[fuse\_filter] wheel\_radius = 0.0886} \\
+  $b$ & 0.8999 m & 2 & \ini{wheel\_base = 0.8999} & \ini{[odometry\_to\_path\_filter] wheel\_distance}; \ini{[fuse\_filter] wheel\_base} \\
+  $\mathbf d$ & [0.5285, 0.3960] m & 3 & \ini{htc.lever\_arm} & \ini{[rerun\_sink]}, \ini{[odometry\_to\_path\_filter] htc\_lever\_arm}; \warn\ \texttt{fuse\_filter} and the robot's \texttt{Htracker} use $[0.670, 0.317]$ \\
+  $\alpha$ & 0.1166 rad ($6.68^\circ$) & 4 + 4b & \ini{htc.yaw\_offset} & \ini{[rerun\_sink]}, \ini{[odometry\_to\_path\_filter] htc\_yaw\_offset}; \warn\ not in \texttt{fuse\_filter} \\
+  $k$ & \textbf{1} (nominal; 1.0297 only in the \texttt{giro\_*} session) & 5 & \ini{imu.scale = 1.0} & \texttt{fuse\_filter} has no scale key (assumes 1) \\
+  $\beta$ & \textbf{0} (nominal; $-0.0424$ only in the \texttt{giro\_*} session) & 5 & \ini{imu.bias = 0.0} & \ini{[fuse\_filter] gyro\_bias = 0.0}; the 3rd-order filter learns the residual \\
+  \bottomrule
+  \end{tabular}};
+
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,340 @@
+% Calibration board, STEP 3: lever arm d of the HTC tracker (tracker frame) from the spin.
+% One self-contained page: messages, pre-processing, model, assumptions, regression, checks,
+% uncertainty, solution, sensitivity, and where the result is actually used.
+% Numbers from scripts/calibrate_odometry.py (estimate(), step 3) on the bags of 15/12/2026.
+% Figure: figures/step3_lever_arm.png.
+% Build:  pdflatex step3_board.tex
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration, Step 3: lever arm of the HTC tracker from the spin};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$)
+  {Goal: estimate $\mathbf d = [d_x, d_y]$, the position of the HTC tracker relative to the wheel midpoint, in the
+  \emph{tracker} frame. With it every HTC sample is moved from the tracker to the midpoint,
+  $\mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d$, which is the point the filter estimates. This step uses \textbf{only the HTC}: it
+  needs nothing from steps 1--2 (encoders are used only in the checks).\\[2pt]
+  Code: \texttt{scripts/calibrate\_odometry.py}, function \texttt{estimate()} (block ``3.'').
+  \quad \hc{red} = constant fixed in the code \quad \ini{blue} = key in \texttt{mads.ini}};
+
+% =============================================================== in short
+\node[box=gn, text width=406mm, line width=1.6pt] (glance) at ($(sub.south west)+(0,-6mm)$) {\ttl{In short: what step 3 does}
+  \begin{minipage}[t]{392mm}\begin{enumerate}\setlength{\itemsep}{1pt}
+    \item Use \textbf{only the spin bag} (wheels at opposite speeds) and \textbf{only the HTC}: tracker position $\mathbf p_{\mathrm{raw}}$ and rotation $R$ from \texttt{Htracker\_raw}. No encoders, no $P$, $Q$, $b$.
+    \item Keep the samples with $\ge 4$ lighthouses inside the driver time span: 1093 samples, 5.6 turns.
+    \item Idea: the wheel midpoint stands still at $\mathbf p_0$ and the tracker goes round it on a circle; the lever arm $\mathbf d$ is fixed in the tracker frame.
+    \item Model: $\mathbf p_{\mathrm{raw},i} = \mathbf p_0 + R_i\,\mathbf d$, two equations per sample, \textbf{linear} in the 4 unknowns $(\mathbf p_0, \mathbf d)$.
+    \item \textbf{One least-squares regression} on 2186 equations; $\mathbf p_0$ is thrown away, $\mathbf d$ is the result.
+    \item Bootstrap (1000 resamples of 2 s blocks) only for the 95\% intervals.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $\mathbf d = [0.5285,\ 0.3960]$ m ($\pm 2.5$ mm); the robot's hardcoded $\mathbf d_0 = [0.670,\ 0.317]$ is 16 cm off.\end{minipage}};
+
+% =============================================================== row 0: notation
+\node[box=prv, text width=406mm] (nota) at ($(glance.south west)+(0,-8mm)$) {\ttl{0. Notation (every symbol on this board)}
+  \footnotesize\renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  \mathbf p_{\mathrm{raw},i} & horizontal position of the HTC tracker at sample $i$: rows 0--1 of the last column of \texttt{H} & m & arena frame, \texttt{Htracker\_raw} \\
+  R_i,\ R_{rc} & upper-left $2\times2$ block of the rotation of \texttt{H} (rows/columns 0--1), element row $r$ column $c$ counted from 0 & -- & a true 2D rotation only if the tracker is level \\
+  \text{tracker frame} & axes fixed to the tracker; $x$ = first column of $R$ & & \\
+  \text{robot frame} & $x$ forward (direction of travel), $y$ to the left, origin at the wheel midpoint & & \\
+  \mathbf p_m & position of the wheel midpoint (centre of the axle) & m & arena frame \\
+  \mathbf p_0 & the still point of the spin = midpoint position during the spin (unknown) & m & nuisance, $[-0.814, 0.036]$ \\
+  \mathbf d = [d_x, d_y] & lever arm: from the midpoint to the tracker, \textbf{in the tracker frame} & m & \textbf{the unknown of step 3} \\
+  \mathbf d_0 & lever arm hardcoded on the robot to compute \texttt{Htracker} & m & $[0.670,\ 0.31742]$ \\
+  d_z & vertical component of the lever arm (height of the tracker above the axle) & m & assumed 0 (box 5.3) \\
+  \psi,\ \alpha & tracker yaw $\operatorname{atan2}(R_{10},R_{00})$; mounting yaw, $\theta = \psi + \alpha$ & rad & $\alpha$ from step 4, only for the robot frame \\
+  \bottomrule
+  \end{tabular}\hspace{6mm}%
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  i & index of the HTC samples of the spin, $1\ldots1093$ & -- & \\
+  t & time from \texttt{timestamp.\$date}, from the start of the bag & s & robot clock \\
+  \boldsymbol\varepsilon_i & residual (2-vector): $\mathbf p_{\mathrm{raw},i} - (\mathbf p_0 + R_i\,\mathbf d)$ & m & shown in cm \\
+  \mathbf y,\ A,\ \mathbf x & data vector ($2186$: $x$ and $y$ of every sample), regressor matrix ($2186\times4$), unknowns $[p_{0x}, p_{0y}, d_x, d_y]$ & & hat = estimate \\
+  \kappa(A) & condition number $\sigma_{\max}/\sigma_{\min}$ & -- & box 6 \\
+  n_R,\ n_L,\ r_R,\ r_L,\ b & encoder counts, wheel radii, wheel base (steps 1--2) & tick, m & only in the checks of box 5 \\
+  \delta & distance of the instantaneous centre of rotation (ICR) from the midpoint, along the axle & m & box 5.2 \\
+  B,\ \ell,\ \mathbf d^*_\ell & number of bootstrap resamples (not $b$!); resample index; estimate of $\mathbf d$ on resample $\ell$ & --, --, m & $B = 1000$, box 8 \\
+  |\mathbf d| & length of the lever arm $\sqrt{d_x^2+d_y^2}$ = radius of the tracker circle & m & 0.660 \\
+  \bottomrule
+  \end{tabular}};
+
+% =============================================================== row 1: data
+\node[box=htc, text width=128mm] (bags) at ($(nota.south west)+(0,-8mm)$) {\ttl{1. Data: one bag, the spin}
+  \texttt{giro\_-15\_15.bag}, 15/12/2026 12:35, set points (sx, dx) = ($-15$, 15): the wheels at opposite
+  speeds, so the robot turns on the spot (sx = left, dx = right, driver units).\\[4pt]
+  \begin{tabular}{@{}ll@{}}
+  \toprule
+  duration / HTC samples & 109.4 s / \textbf{1093} \\
+  standstill & none: it spins from the first sample \\
+  $\Delta n_L$, $\Delta n_R$ & $-116232$, $+116248$ tick \\
+  HTC yaw change $\Delta\psi$ & $+35.20$ rad = \textbf{5.60 turns} \\
+  one turn & 19.5 s (0.32 rad/s) \\
+  tracker circle & radius 0.660 m around $\mathbf p_0$ \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  Why a spin: the midpoint stays still while the tracker goes round it, so the tracker position is
+  ``fixed point + rotating lever arm'', the simplest possible model.};
+
+\node[box=enc, text width=118mm] (msgs) at ($(bags.north east)+(6mm,0)$) {\ttl{2. Messages and fields used}
+  \textbf{\texttt{htc}} (10 Hz): \texttt{Htracker\_raw.pose.H} ($4\times4$, the tracker in the arena frame):
+  \begin{itemize}\itemsep0pt
+  \item position $\mathbf p_{\mathrm{raw}}$ = \texttt{H[0:2, 3]};
+  \item rotation $R$ = \texttt{H[0:2, 0:2]} (the full $3\times3$ only in the $d_z$ check);
+  \item \texttt{n\_lighthouses} (quality filter).
+  \end{itemize}
+  \textbf{time}: \texttt{timestamp.\$date} written on the robot (1 ms).\\[3pt]
+  \textbf{\texttt{driver}}: only for the checks (ICR position, midpoint motion).\\[3pt]
+  \textit{Not used}: \texttt{Htracker} is \texttt{Htracker\_raw} moved by the robot's $\mathbf d_0$
+  ($R\T(\mathbf p_{\mathrm{raw}} - \mathbf p) = \mathbf d_0$ to $10^{-7}$ m in every message): it is the thing being corrected.
+  \texttt{calibrated\_imu} not used.};
+
+\node[box=prv, text width=150mm] (pre) at ($(msgs.north east)+(6mm,0)$) {\ttl{3. Pre-processing (\texttt{load()})}
+  \textbf{3.1 HTC quality:} drop samples with \texttt{n\_lighthouses} $< \hc{4}$ (none in this bag).\\[3pt]
+  \textbf{3.2 Time span:} keep only HTC samples inside the time span of the driver and gyro messages
+  (1094 $\to$ 1093: one at the edge).\\[3pt]
+  \textbf{3.3 Split \texttt{H}:} $\mathbf p_{\mathrm{raw},i}$ and $R_i$ as in box 2. No unwrapping, no interpolation:
+  this step uses each HTC sample on its own, no encoder data.\\[3pt]
+  \textbf{3.4 No ``moving'' selection:} unlike step 2 all samples are used. A still sample would still obey
+  the model (same $\mathbf p_0$, same $\mathbf d$), only adding nothing new.\\[3pt]
+  Result: \textbf{1093} pairs $(\mathbf p_{\mathrm{raw},i},\ R_i)$ $\to$ 2186 scalar equations.};
+
+\node[row, fit=(bags)(msgs)(pre)] (r1) {};
+
+% =============================================================== row 2: model + assumptions
+\node[box=mod, text width=200mm] (model) at ($(r1.south west)+(0,-14mm)$) {\ttl{4. Model: a fixed point and a rotating lever arm}
+  The tracker is rigidly fixed on the robot at $\mathbf d$ from the midpoint, $\mathbf d$ constant in the tracker frame.
+  In the arena frame the lever arm is $R\,\mathbf d$, so at any time (rigid body):
+  \[
+  \mathbf p_{\mathrm{raw}} = \mathbf p_m + R\,\mathbf d
+  \qquad\Longleftrightarrow\qquad
+  \mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d .
+  \]
+  In the spin the midpoint does not move, $\mathbf p_m = \mathbf p_0$, hence for every sample
+  \[
+  \mathbf p_{\mathrm{raw},i} = \mathbf p_0 + R_i\,\mathbf d + \boldsymbol\varepsilon_i ,
+  \]
+  \textbf{linear} in the four unknowns $(\mathbf p_0, \mathbf d)$, since $R_i$ is measured. Geometrically the tracker runs
+  on a circle around $\mathbf p_0$: the \textbf{radius} gives $|\mathbf d|$, and the angle between the tracker $x$ axis
+  and the radius gives the \textbf{direction} of $\mathbf d$ (a plain circle fit would give only $|\mathbf d|$).\\[4pt]
+  \fcolorbox{modD}{white}{\parbox{192mm}{\textbf{Why in the tracker frame.} $R$ is measured by the HTC itself, so
+  $\mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d$ needs no other angle: the filter can use $\mathbf d$ directly and the mounting yaw
+  $\alpha$ is not needed here. To express $\mathbf d$ in the robot frame (e.g.\ to check it with a tape) $\alpha$ is
+  needed: $\mathbf d_{\mathrm{robot}} = R_z(-\alpha)\,\mathbf d = [0.571,\ 0.332]$ m with $\alpha = 0.1166$ rad (step 4).\\[2pt]
+  \textbf{Why the robot's \texttt{Htracker} is wrong:} it uses $\mathbf d_0 = [0.670, 0.317]$. Then
+  $\mathbf p_{\mathrm{raw}} - R\,\mathbf d_0 = \mathbf p_0 + R(\mathbf d - \mathbf d_0)$: the ``midpoint'' runs on a circle of radius
+  $|\mathbf d - \mathbf d_0| = 16.2$ cm instead of standing still (figure, a, orange).}}};
+
+\node[box=ass, text width=200mm] (ass) at ($(model.north east)+(6mm,0)$) {\ttl{5. Assumptions (and how they are checked)}
+  \textbf{5.1 Rigid planar motion}, tracker rigidly fixed: $\mathbf d$ constant. \emph{Check}: fitting each of the 5 full
+  turns on its own gives $d_x$ = 0.5312, 0.5272, 0.5319, 0.5288, 0.5281 and $d_y$ = 0.3967, 0.3972, 0.3951,
+  0.3984, 0.3981 (sd 1.8 and 1.2 mm). \ok\\[2pt]
+  \textbf{5.2 The midpoint is still.} (a) The robot turns about the ICR, not exactly about the midpoint:
+  $\delta = \frac b2\,\frac{r_R n_R + r_L n_L}{r_R n_R - r_L n_L} = -1.1$ mm, negligible. (b) Per turn, $\mathbf p_0$ drifts by
+  0.6 cm in $x$ and 1.6 cm in $y$ over the 5 turns (slow slide on the floor); the fit takes the mean
+  $\mathbf p_0$, and $\mathbf d$ per turn stays within 2 mm (5.1). \ok\\[2pt]
+  \textbf{5.3 $d_z = 0$} (the tracker height does not matter). \warn\ The tracker is tilted by 5.8$^\circ$ on
+  average (up to 17.7$^\circ$), so its height appears as horizontal motion. Fitting $d_z$ too (full $3\times3$ $R$)
+  gives $d_z = 0.164$ m, $\mathbf d = [0.5306, 0.3912]$ (+2.1 and $-4.8$ mm) and residual 2.96 instead of 3.43 cm.
+  Not adopted: the filter is 2D and uses $d_z = 0$, so $\mathbf d$ is the best \emph{2D} lever arm.\\[2pt]
+  \textbf{5.4 HTC noise} zero mean but autocorrelated (residual peaks once per turn, figure c)
+  $\Rightarrow$ fit over all samples, block bootstrap.\\[2pt]
+  \textbf{5.5 $R_i$ exact.} The HTC orientation also has noise (about 2--3$^\circ$), which enters the regressors;
+  with $|\mathbf d| = 0.66$ m this is a few cm per sample, averaged over 1093 samples.};
+
+\node[row, fit=(model)(ass)] (r2) {};
+
+% =============================================================== row 3: regression + checks
+\node[box=reg, text width=200mm] (reg) at ($(r2.south west)+(0,-14mm)$) {\ttl{6. Regression: ordinary least squares, two equations per sample}
+  Every sample gives one equation for $x$ and one for $y$:
+  \[
+  \begin{bmatrix} p_{\mathrm{raw},i,x}\\ p_{\mathrm{raw},i,y}\end{bmatrix}
+  =
+  \begin{bmatrix} 1 & 0 & R_{i,00} & R_{i,01}\\ 0 & 1 & R_{i,10} & R_{i,11}\end{bmatrix}
+  \begin{bmatrix} p_{0x}\\ p_{0y}\\ d_x\\ d_y\end{bmatrix}
+  + \boldsymbol\varepsilon_i ,
+  \]
+  stacked for $i = 1\ldots1093$: $\mathbf y = A\,\mathbf x + \boldsymbol\varepsilon$ with $A$ of size $2186\times4$, and
+  \[
+  \hat{\mathbf x} = \arg\min_{\mathbf x}\ \lVert\mathbf y - A\mathbf x\rVert^2 = (A\T A)^{-1}A\T\mathbf y .
+  \]
+  One regression on the real data, \texttt{numpy.linalg.lstsq}, all samples with the same weight.\\[3pt]
+  \textbf{Conditioning: $\kappa(A) = 1.05$}, almost perfect (the best of all steps). Over 5.6 turns $R_i$ points
+  in every direction, so the $R$ columns average to about 0 (independent of the constant columns of
+  $\mathbf p_0$) and are orthogonal to each other.\\[3pt]
+  Residual: rms 3.43 cm (2D), max 10.1 cm. Tracker distance from $\hat{\mathbf p}_0$: 0.6597 m on average,
+  sd 2.1 cm, against $|\hat{\mathbf d}| = 0.6604$ m.};
+
+\node[box=reg, text width=200mm] (chk) at ($(reg.north east)+(6mm,0)$) {\ttl{7. What the fit means (figure a, b)}
+  \textbf{(a) Seen from above}: the tracker (grey) goes round a circle of radius 0.66 m. Moving every sample to
+  the midpoint with the fitted $\mathbf d$ collapses the circle to a small cloud (blue, rms 3.43 cm) around
+  $\hat{\mathbf p}_0$: the midpoint really stands still. With the robot's $\mathbf d_0$ the ``midpoint'' still draws a
+  circle of 16.2 cm radius (orange, rms 16.5 cm).\\[3pt]
+  \textbf{(b) Seen from the tracker}: rotating every tracker position back into the tracker frame,
+  $R_i\T(\mathbf p_{\mathrm{raw},i} - \hat{\mathbf p}_0)$, all samples fall on one point, the lever arm itself. The cloud is
+  centred on $\hat{\mathbf d}$; the robot's $\mathbf d_0$ lies outside it.\\[3pt]
+  \textbf{Comparison with the robot's value:}\\[2pt]
+  \begin{tabular}{@{}lccc@{}}
+  \toprule
+   & $d_x$ [m] & $d_y$ [m] & $|\mathbf d|$ [m] \\
+  \midrule
+  fitted $\hat{\mathbf d}$ & 0.5285 & 0.3960 & 0.660 \\
+  robot $\mathbf d_0$ & 0.6700 & 0.3174 & 0.741 \\
+  difference $\hat{\mathbf d} - \mathbf d_0$ & $-0.1415$ & $+0.0786$ & 0.162 \\
+  \bottomrule
+  \end{tabular}\\[3pt]
+  In the robot frame (with $\alpha$) the robot's \texttt{Htracker} is 13.1 cm behind and 9.5 cm to the left of the
+  true midpoint.};
+
+\node[row, fit=(reg)(chk)] (r3) {};
+
+% =============================================================== row 3b: bootstrap
+\node[box=sol, text width=406mm] (boot) at ($(r3.south west)+(0,-14mm)$) {\ttl{8. Uncertainty: moving-block bootstrap (same procedure as step 1, box 8 there)}
+  \begin{minipage}[t]{196mm}
+  The regression of box 6 is done \textbf{once} on the real data and gives $\hat{\mathbf d}$; the bootstrap does not
+  change it, it measures how much it would change if the spin were repeated. In each of the
+  $B = \hc{1000}$ resamples (seed \hc{0}) the spin is rebuilt from blocks of \hc{20} consecutive HTC samples
+  (2 s) drawn with repetition, and the same regression is redone. The 95\% CI is the 2.5 and 97.5
+  percentiles of the 1000 values. (The script redoes steps 1--5 in each resample; step 3 depends only
+  on the spin bag.)
+  \end{minipage}\hspace{8mm}%
+  \begin{minipage}[t]{196mm}
+  \textbf{Result:} $d_x$ sd 2.5 mm, $d_y$ sd 2.7 mm. The correlation between $d_x^*$ and $d_y^*$ is 0.002: the cloud
+  is round (figure d), unlike $P, Q$ in step 1. The reason is the same as the perfect conditioning: the
+  spin covers all directions equally, so no direction of $\mathbf d$ is measured better than another.\\[2pt]
+  \textbf{Not included:} the choice $d_z = 0$ (box 5.3, up to 4.8 mm on $d_y$, of the same size as the CI).
+  \end{minipage}};
+
+\node[row, fit=(boot)] (r3b) {};
+
+% =============================================================== row 4: solution + figure
+\node[box=sol, text width=130mm] (sol) at ($(r3b.south west)+(0,-14mm)$) {\ttl{9. Solution of step 3}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+   & estimate & 95\% CI & sd \\
+  \midrule
+  $d_x$ & \textbf{0.5285 m} & [0.5238, 0.5333] & 2.5 mm \\
+  $d_y$ & \textbf{0.3960 m} & [0.3910, 0.4016] & 2.7 mm \\
+  $|\mathbf d|$ & 0.6604 m & [0.6555, 0.6656] & \\
+  $\mathbf d_{\mathrm{robot}} = R_z(-\alpha)\,\mathbf d$ & $[0.571,\ 0.332]$ m & (needs $\alpha$, step 4) & \\
+  $\mathbf p_0$ & \multicolumn{2}{l}{$[-0.814,\ 0.036]$ m \quad nuisance: not used} & \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize sd = standard deviation of the 1000 bootstrap estimates.}\\[4pt]
+  \textbf{The robot's value is clearly wrong}: $\mathbf d_0 = [0.670, 0.317]$ is 14 cm and 8 cm away, 57 and 29
+  standard deviations; its length 0.741 m against 0.660 m.\\[3pt]
+  \textbf{Sensitivity} (not in the CI):\\[1pt]
+  \begin{tabular}{@{}lll@{}}
+  \toprule
+  variant & $\mathbf d$ [m] & change \\
+  \midrule
+  as estimated & [0.5285, 0.3960] & -- \\
+  with $d_z$ fitted & [0.5306, 0.3912] & +2.1, $-4.8$ mm \\
+  ICR instead of midpoint & & about 1 mm \\
+  single turns (5) & sd 1.8, 1.2 mm & \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  All at the millimetre level, against the 16 cm error of the robot's value.};
+
+\node[anchor=north west, inner sep=0pt] (fig) at ($(sol.north east)+(6mm,0)$)
+  {\includegraphics[width=272mm]{figures/step3_lever_arm.png}};
+\node[anchor=north west, align=left, text width=272mm, font=\footnotesize] (figcap) at ($(fig.south west)+(0,-1mm)$)
+  {\textbf{How to read it.}
+  \textbf{(a)} The spin seen from above: tracker positions (grey, a circle of 0.66 m), the midpoint computed with
+  the fitted $\mathbf d$ (blue: a small cloud, it stands still), and with the robot's $\mathbf d_0$ (orange: a 16 cm circle, wrong).
+  \textbf{(b)} Every tracker position rotated back into the tracker frame, relative to $\hat{\mathbf p}_0$: the points pile up on
+  the lever arm (blue dot); the robot's $\mathbf d_0$ (orange square) is off the cloud; the cross is the midpoint. Same scale on both axes;
+  green: the robot axes ($x$ forward, $y$ left), turned by $\alpha = 6.7^\circ$ from the tracker axes (step 4).
+  \textbf{(c)} Residuals in $x$ and $y$: a few cm, with peaks about once per turn (19.5 s), from the tilt of the tracker
+  (box 5.3).
+  \textbf{(d)} The 1000 bootstrap values of $\mathbf d$ (zoom, in cm) with the 95\% CI of each component: a round cloud
+  about 1 cm wide.};
+
+\node[row, fit=(sol)(fig)(figcap)] (r4) {};
+
+% =============================================================== row 5: where it is used
+\node[box=use, text width=406mm] (use) at ($(r4.south west)+(0,-14mm)$) {\ttl{10. From step 3 to the values in use: is this really what runs?}
+  The HTC is used as ``position of the wheel midpoint'' only after $\mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d$ with
+  $\mathbf d = [0.5285, 0.3960]$ (and, for the heading, $\theta = \psi + \alpha$ from step 4).\\[4pt]
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}p{78mm}p{92mm}p{110mm}p{110mm}@{}}
+  \toprule
+  where & values & check & verdict \\
+  \midrule
+  \texttt{mads.ini} \texttt{[async\_fusion]} (our plugin) &
+  \ini{htc.lever\_arm = [0.5285, 0.3960]} (+ \ini{htc.yaw\_offset = 0.1166}) &
+  read from \texttt{Htracker\_raw}, $\mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d$ in \texttt{async\_fusion.cpp}; unit test
+  \texttt{test\_htc\_mounting} &
+  \ok\ step 3 value \\
+  \texttt{mads.ini} \texttt{[rerun\_sink]} (viewer) &
+  \ini{htc\_lever\_arm = [0.5285, 0.3960]} &
+  orange ``htc, corrected'' track; the brown track is the robot's \texttt{Htracker} &
+  \ok \\
+  \texttt{mads.ini} \texttt{[odometry\_to\_path\_filter]} &
+  \ini{htc\_lever\_arm = [0.5285, 0.3960]} &
+  only the initial pose of the dead reckoning &
+  \ok \\
+  \texttt{mads.ini} \texttt{[fuse\_filter]} (colleague's plugin) &
+  reads \texttt{Htracker} &
+  no key for the lever arm: it uses the robot's $\mathbf d_0$ &
+  \warn\ 16 cm error, cannot be fixed from the ini \\
+  the robot itself (\texttt{Htracker} field) &
+  $\mathbf d_0 = [0.670, 0.31742]$, no yaw offset &
+  hardcoded on the robot &
+  \warn\ wrong; worth fixing at the source \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{What it does in the filter.} With $\mathbf d_0$ the HTC ``midpoint'' is off by 16 cm in a direction that turns with
+  the robot: the HTC correction pulls the estimate toward a point that is not the midpoint, a bias that
+  changes with the heading. With $\hat{\mathbf d}$ the remaining error is the HTC noise (a few cm).};
+
+% =============================================================== arrows between rows
+\draw[arr] (r1.south) -- node[lab, right=2pt] {1093 pairs $(\mathbf p_{\mathrm{raw},i},\ R_i)$} (r1.south |- r2.north);
+\draw[arr] (r2.south) -- node[lab, right=2pt] {linear model $\mathbf p_{\mathrm{raw}} = \mathbf p_0 + R\,\mathbf d$} (r2.south |- r3.north);
+\draw[arr] (r3.south) -- node[lab, right=2pt] {$\hat{\mathbf d}$ (estimate, once) $+$ the same fit to repeat} (r3.south |- r3b.north);
+\draw[arr] (r3b.south) -- node[lab, right=2pt] {95\% CI} (r3b.south |- r4.north);
+\draw[arr] (r4.south) -- node[lab, right=2pt] {$\mathbf d$ $\to$ \texttt{mads.ini}} (r4.south |- use.north);
+
+\end{tikzpicture}
+\end{document}

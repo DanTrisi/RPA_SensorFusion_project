@@ -1,0 +1,27 @@
+straight giro_15_15       41.7 s, 417 HTC samples, dn_L +37641, dn_R +37660, HTC yaw +0.002 rad
+spin     giro_-15_15     109.4 s, 1093 HTC samples, dn_L -116232, dn_R +116248, HTC yaw +35.202 rad
+circle   giro_0_15        95.1 s, 951 HTC samples, dn_L +13670, dn_R +101089, HTC yaw +13.199 rad
+
+param        nominal   estimate   95% CI (block bootstrap, B=1000)
+r_R           0.0880    0.08838   [0.08663, 0.09034] m
+r_L           0.0880    0.08882   [0.08727, 0.09072] m
+b             0.8800    0.89987   [0.88319, 0.91983] m
+d_x           0.6700    0.52851   [0.52382, 0.53332] m
+d_y           0.3174    0.39596   [0.39100, 0.40156] m
+alpha         0.0000    6.20348   [5.47859, 7.22426] deg
+k_gyro        1.0000    1.02967   [1.02573, 1.03349] -
+bias_gyro     0.0000   -0.04237   [-0.04346, -0.04110] rad/s
+
+r_R / r_L = 0.99499  [0.98936, 0.99967];  mean radius 0.08860 m;  |d| = 0.6604 m (nominal 0.7414)
+gyro bias of each bag alone (given k): giro_15_15 -0.0396, giro_-15_15 -0.0422, giro_0_15 -0.0428 rad/s
+
+encoders-only dead reckoning vs HTC over each whole bag, after the best rigid alignment:
+ATE RMS [cm] / final position error [cm] / final heading error [deg]
+bag                           nominal             calibrated       calib., 1 radius
+giro_15_15         8.8    3.8   +5.24      9.2    2.8   -1.83      9.3    3.8   -1.00
+giro_-15_15       16.4   15.6  +14.10      3.4    3.6   +2.59      3.4    3.5   +3.46
+giro_0_15          7.9    5.6   -2.63      4.0    3.0   -1.40      4.1    1.9   -0.20
+
+mads.ini [async_fusion]: wheel_radius = 0.08860, wheel_base = 0.8999, imu.bias = -0.0424  (gyro scale 1.0297 has no key)
+saved Robot Parameters Calibration/figures/odometry_calibration.png
+saved Robot Parameters Calibration\figures\odometry_calibration_data.png

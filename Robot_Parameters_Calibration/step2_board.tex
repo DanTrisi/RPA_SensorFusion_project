@@ -1,0 +1,350 @@
+% Calibration board, STEP 2: wheel base b and wheel radii r_R = P b, r_L = Q b from the distance
+% of the straight run (HTC position), with P, Q from step 1.
+% One self-contained page: messages, pre-processing, model, assumptions, line fit, regression,
+% uncertainty, solution, sensitivity, and where the result is actually used.
+% Numbers from scripts/calibrate_odometry.py (estimate(), step 2) on the bags of 15/12/2026.
+% Figure: figures/step2_distance_fit.png.
+% Build:  pdflatex step2_board.tex
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration, Step 2: wheel base and wheel radii from the distance of the straight run};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$)
+  {Goal: estimate the wheel base $b$, and from it the radii $r_R = P\,b$, $r_L = Q\,b$. Step 1 gave only the
+  ratios $P = r_R/b$, $Q = r_L/b$ (from the yaw); a yaw never fixes an absolute size, so a \emph{distance} is
+  needed: the 5 m straight run, measured by the HTC \emph{position}.\\[2pt]
+  Code: \texttt{scripts/calibrate\_odometry.py}, functions \texttt{moving()}, \texttt{line\_fit()} and
+  \texttt{estimate()} (block ``2.''). \quad \hc{red} = constant fixed in the code \quad \ini{blue} = key in
+  \texttt{mads.ini}};
+
+% =============================================================== in short
+\node[box=gn, text width=406mm, line width=1.6pt] (glance) at ($(sub.south west)+(0,-6mm)$) {\ttl{In short: what step 2 does}
+  \begin{minipage}[t]{392mm}\begin{enumerate}\setlength{\itemsep}{1pt}
+    \item Take $P$ and $Q$ from step 1 and use \textbf{only the straight-run bag}.
+    \item Keep only the samples in motion: the first 6 s, robot still, are dropped. 356 HTC samples are left.
+    \item Find the line of the path: the tracker positions lie almost on a line; \textbf{PCA} gives its direction $\mathbf u$.
+    \item Distance according to the HTC: project each position on the line; $s_i$ is the distance travelled, about 5 m in all.
+    \item Distance according to the encoders, up to $b$: with $P$, $Q$ known the midpoint has travelled $b\,x_i$, with $x_i = \tfrac c2\,(P\,n_{R,i} + Q\,n_{L,i})$.
+    \item \textbf{Linear regression} $s_i = b\,x_i + a$: a straight line of $s$ against $x$; the slope is $b$, the intercept $a$ is only the starting point and is thrown away.
+    \item Radii: $r_R = P\,b$ and $r_L = Q\,b$. Bootstrap (1000 resamples) for the 95\% intervals.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $b = 0.8999$ m, \ $r_R = 0.08838$ m, \ $r_L = 0.08882$ m \ (mean $0.0886$ m, the value in \texttt{async\_fusion}).\end{minipage}};
+
+% =============================================================== row 0: notation
+\node[box=prv, text width=406mm] (nota) at ($(glance.south west)+(0,-8mm)$) {\ttl{0. Notation (every symbol on this board)}
+  \footnotesize\renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  n_R,\ n_L & cumulative encoder count of the right / left wheel, $0$ at the first \texttt{driver} message of the bag; $>0$ = wheel rolling forward & tick & from \texttt{encoders.right/left} \\
+  n_{R,i},\ n_{L,i} & the same, interpolated at the time $t_i$ of HTC sample $i$ & tick & \\
+  N,\ c = 2\pi/N & encoder ticks per wheel revolution; wheel rotation per tick ($c\,n$ = wheel angle) & tick/rev, rad/tick & \hc{4096}; $1.534\cdot10^{-3}$ \\
+  r_R,\ r_L,\ \bar r & right / left wheel radius; their mean $(r_R+r_L)/2$ & m & nominal 0.088 \\
+  b & \emph{effective} distance between the two wheel contact points (track width; key \ini{wheel\_base}) & m & nominal 0.88 \\
+  P,\ Q & $r_R/b$, $r_L/b$: \textbf{input from step 1}, taken as known here & -- & 0.098210, 0.098704 \\
+  \mathbf p_{\mathrm{raw},i} & horizontal position of the HTC tracker at sample $i$ (first two rows of the last column of \texttt{H}) & m & arena frame, \texttt{Htracker\_raw} \\
+  \mathbf p_{m} & position of the wheel midpoint (centre of the axle) & m & \\
+  R,\ \mathbf d,\ \alpha & tracker rotation ($2\times2$ upper block of \texttt{H}); lever arm midpoint$\to$tracker in the tracker frame; mounting yaw & --, m, rad & from steps 3--4; \emph{not needed} here (box 4) \\
+  \theta & robot heading (direction of travel of the midpoint) & rad & CCW $>0$ \\
+  t,\ t_i & time from \texttt{timestamp.\$date}; time of HTC sample $i$ & s & robot clock \\
+  \bottomrule
+  \end{tabular}\hspace{6mm}%
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  i & index of the \emph{moving} HTC samples of the straight run, $1\ldots356$ & -- & box 3 \\
+  \bar{\mathbf p} & mean of the moving tracker positions (a point on the fitted line) & m & \\
+  \mathbf u & unit vector along the fitted line, oriented in the direction of travel & -- & box 6 \\
+  s_i & distance travelled along the line, measured by the HTC: $(\mathbf p_{\mathrm{raw},i}-\bar{\mathbf p})\cdot\mathbf u$ & m & from $-2.39$ to $+2.56$ \\
+  e_i & perpendicular distance of $\mathbf p_{\mathrm{raw},i}$ from the line, along $\mathbf u_\perp$ ($\mathbf u$ turned by $+90^\circ$); scatter, not used in the fit & m & sd 1.7 cm \\
+  x_i & $\frac c2(P\,n_{R,i}+Q\,n_{L,i})$: distance travelled by the midpoint according to the encoders, \emph{divided by $b$} & rad (dimensionless) & 0 to 5.69 \\
+  a & intercept: value of $s$ when the encoders read 0, i.e.\ position of the start along $\mathbf u$ (nuisance parameter: needed for the fit, value not used) & m & $-2.549$ \\
+  \varepsilon_i & residual: HTC distance minus model, $s_i - (b\,x_i + a)$ & m & shown in cm \\
+  A,\ \hat{\ } & regressor matrix $[x_i,\ 1]$ ($356\times2$); hat = estimate & & \\
+  B,\ \ell,\ b^*_\ell & number of bootstrap resamples (not $b$!); resample index; estimate of $b$ on resample $\ell$ & --, --, m & $B = 1000$, box 8 \\
+  v_{\min} & threshold that defines a ``moving'' sample & m per sample & \hc{1 mm} (= 1 cm/s) \\
+  \bottomrule
+  \end{tabular}};
+
+% =============================================================== row 1: data
+\node[box=htc, text width=128mm] (bags) at ($(nota.south west)+(0,-8mm)$) {\ttl{1. Data: one bag, the straight run}
+  \texttt{giro\_15\_15.bag}, 15/12/2026 12:33, set points (sx, dx) = (15, 15): both wheels at the same
+  speed command (sx = left, dx = right, driver units).\\[4pt]
+  \begin{tabular}{@{}ll@{}}
+  \toprule
+  duration / HTC samples & 41.7 s / 417 (after the quality filter) \\
+  standstill at the start & 6.1 s (not used, box 3) \\
+  moving samples used & \textbf{356} (6.1 s to 41.7 s) \\
+  $\Delta n_L$, $\Delta n_R$ & $+37641$, $+37660$ tick \\
+  speed & about 0.14 m/s \\
+  length along the line (HTC) & \textbf{4.95 m} \\
+  HTC yaw change, $\Delta\psi$ & $+0.002$ rad: really straight \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{Also needed:} $P$ and $Q$ from step 1 (which uses all three bags).};
+
+\node[box=enc, text width=118mm] (msgs) at ($(bags.north east)+(6mm,0)$) {\ttl{2. Messages and fields used}
+  \textbf{\texttt{driver}} ($\sim$124 Hz): \texttt{encoders.left} $= n_L$, \texttt{encoders.right} $= n_R$,
+  cumulative ticks; \hc{$N = 4096$} ticks per wheel revolution.\\[3pt]
+  \textbf{\texttt{htc}} (10 Hz): \texttt{Htracker\_raw.pose.H} ($4\times4$, tracker in the arena frame)
+  $\to$ the \textbf{position} $\mathbf p_{\mathrm{raw}}$ = first two rows of the last column. $R$ is used only in
+  the check of box 5 (midpoint instead of tracker). \texttt{n\_lighthouses} (quality filter).\\[3pt]
+  \textbf{time}: \texttt{timestamp.\$date} written on the robot (one clock for all topics, 1 ms).\\[3pt]
+  \textit{Not used}: \texttt{Htracker} (robot's wrong lever arm), the HTC yaw, \texttt{calibrated\_imu}.};
+
+\node[box=prv, text width=150mm] (pre) at ($(msgs.north east)+(6mm,0)$) {\ttl{3. Pre-processing (\texttt{load()}, \texttt{moving()})}
+  \textbf{3.1--3.4} as in step 1: encoder counts rebuilt from 0 (reset if $|\delta n| > \hc{1024}$),
+  HTC samples with \texttt{n\_lighthouses} $< \hc{4}$ dropped (5 at the end of this bag), everything
+  interpolated at the HTC times $t_i$.\\[3pt]
+  \textbf{3.5 Moving samples only.} Encoder distance per HTC sample,
+  $\Delta = \frac{d}{di}\big[c\,\hc{0.088}\,\tfrac{n_L+n_R}{2}\big]$ (central difference,
+  \texttt{np.gradient}); keep sample $i$ if $|\Delta_i| > v_{\min} = \hc{1}$ mm, i.e.\ 1 cm/s at 10 Hz.\\
+  Why: in the 6.1 s at standstill $x_i$ does not change but the HTC still wanders, so those samples
+  would only add noise at one end of the line and tilt the fit. The radius \hc{0.088} here is only a
+  threshold, not part of the estimate.\\[3pt]
+  Result: \textbf{356} pairs $(\mathbf p_{\mathrm{raw},i},\ n_{R,i},\ n_{L,i})$, no gap in the middle
+  (the robot never stops).};
+
+\node[row, fit=(bags)(msgs)(pre)] (r1) {};
+
+% =============================================================== row 2: model + assumptions
+\node[box=mod, text width=200mm] (model) at ($(r1.south west)+(0,-14mm)$) {\ttl{4. Model: why a distance gives $b$}
+  Arc rolled by each wheel, and distance travelled by the wheel midpoint (same model as step 1):
+  \[
+  s_R = c\,r_R\,n_R,\qquad s_L = c\,r_L\,n_L,\qquad
+  s_m = \frac{s_R + s_L}{2} = \frac c2\,(r_R\,n_R + r_L\,n_L)
+  = b\,\underbrace{\tfrac c2\,(P\,n_R + Q\,n_L)}_{x} .
+  \]
+  Since $r_R = P\,b$ and $r_L = Q\,b$, the encoder distance is $b$ times a quantity $x$ that is known once
+  $P, Q$ are known. On a straight line the midpoint distance is the distance along the line, which the
+  HTC measures as $s$. So
+  \[
+  s_i = b\,x_i + a + \varepsilon_i .
+  \]
+  \textbf{The tracker can be used instead of the midpoint.} $\mathbf p_{\mathrm{raw}} = \mathbf p_m + R\,\mathbf d$
+  (step 3). With constant heading $R$ is constant, so $R\,\mathbf d$ is a constant shift: the tracker draws a line
+  parallel to the midpoint one and covers the same distances. $\mathbf d$ and $\alpha$ are not needed.\\[4pt]
+  \fcolorbox{modD}{white}{\parbox{192mm}{\textbf{What the straight run really measures.} With $n_R \approx n_L$,
+  $s \approx \bar r\cdot\frac c2(n_R+n_L)$: the distance per tick, i.e.\ the \textbf{mean radius} $\bar r$. The wheel base
+  then follows from the turning gain of step 1: $b = \bar r\,/\,\frac{P+Q}{2}$
+  ($0.08860 / 0.098457 = 0.89987$, exactly the fitted $b$). Since $\frac{P+Q}{2}$ is known to 0.045\%, the
+  uncertainty of $b$ is the uncertainty of the distance, i.e.\ of this one straight run.\\[2pt]
+  \textbf{Consequence:} an error of step 2 scales $\bar r$ and $b$ \emph{together} (correlation 0.999), so the
+  heading per tick $\bar r/b$ does not change: step 2 affects only the distance per tick (speed), never the
+  heading.}}};
+
+\node[box=ass, text width=200mm] (ass) at ($(model.north east)+(6mm,0)$) {\ttl{5. Assumptions (and how they are checked)}
+  \textbf{5.1 Straight line, constant heading.} HTC yaw change $+0.002$ rad; encoder heading change with
+  the calibrated $P, Q$: $-0.026$ rad. That moves $R\,\mathbf d$ by at most $|\mathbf d|\cdot 0.026 \approx 1.7$ cm.
+  \emph{Check}: repeating the fit on the midpoint $\mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d$ (with $\mathbf d$
+  of step 3) gives $b = 0.90025$ instead of $0.89987$ (+0.04\%): negligible. \ok\\[2pt]
+  \textbf{5.2 Rolling without slipping.} \warn\ \emph{Not fully true at the start}: under the acceleration of
+  the heavy walker the wheels slip, the encoders run ahead of the HTC (by about 10 cm after 1 s, up to
+  30 cm after 6 s, then 13--16 cm). The intercept $a$ absorbs a \emph{constant} offset, not this transient.
+  \emph{Sensitivity}: dropping the first 1, 2, 3, 5 s of motion gives $b$ = 0.9040, 0.9061, 0.9092, 0.9094
+  (up to +1.0\%). Inside the 95\% CI, but a systematic effect the bootstrap does not see.\\[2pt]
+  \textbf{5.3 $P$, $Q$ from step 1.} Their uncertainty is carried along: every bootstrap resample redoes
+  step 1 and step 2 together (box 8).\\[2pt]
+  \textbf{5.4 HTC position without scale error.} \warn\ Not checkable here: $b$ and $\bar r$ scale directly with
+  any scale error of the Vive (1\% scale error $\to$ 1\% on $b$ and $\bar r$, heading unaffected).\\[2pt]
+  \textbf{5.5 HTC noise} zero mean but autocorrelated: along-track wobble up to 10--18 cm (likely sway
+  of the tracker mast) $\Rightarrow$ regression over all samples, block bootstrap.\\[2pt]
+  \textbf{5.6 One clock} for \texttt{driver} and \texttt{htc}; \textbf{5.7 $N = 4096$ exact} (only $r/N$ is measured).};
+
+\node[row, fit=(model)(ass)] (r2) {};
+
+% =============================================================== row 3: line fit + regression
+\node[box=reg, text width=200mm] (line) at ($(r2.south west)+(0,-14mm)$) {\ttl{6. Line fit: distance along the run from the HTC positions (\texttt{line\_fit()})}
+  The 356 tracker positions lie on a line; its direction is found by \textbf{principal component analysis}
+  (PCA), i.e.\ the direction of largest spread of the points:
+  \[
+  \bar{\mathbf p} = \frac{1}{356}\sum_i \mathbf p_{\mathrm{raw},i},\qquad
+  M = \begin{bmatrix}(\mathbf p_{\mathrm{raw},1}-\bar{\mathbf p})\T\\ \vdots\\ (\mathbf p_{\mathrm{raw},356}-\bar{\mathbf p})\T\end{bmatrix}
+  = U\,\Sigma\,V\T\ \ (\text{SVD}),\qquad
+  \mathbf u = \text{first column of } V .
+  \]
+  $\mathbf u$ is the unit vector that minimises the sum of the squared \emph{perpendicular} distances $e_i$ of
+  the points from the line (total least squares, both coordinates noisy). Its sign is chosen so that
+  $(\mathbf p_{\mathrm{raw},\mathrm{last}} - \mathbf p_{\mathrm{raw},\mathrm{first}})\cdot\mathbf u > 0$ (along the travel). Then
+  \[
+  s_i = (\mathbf p_{\mathrm{raw},i} - \bar{\mathbf p})\cdot\mathbf u ,\qquad e_i = (\mathbf p_{\mathrm{raw},i} - \bar{\mathbf p})\cdot\mathbf u_\perp .
+  \]
+  Result: $\mathbf u = [-0.6342,\ 0.7731]$ (direction 129.36$^\circ$ in the arena); length 4.95 m; perpendicular
+  scatter $e_i$: sd 1.7 cm, max 6.2 cm. The direction $\mathbf u$ is reused in step 4 (compared with the
+  HTC yaw it gives the mounting yaw $\alpha$).};
+
+\node[box=reg, text width=200mm] (reg) at ($(line.north east)+(6mm,0)$) {\ttl{7. Regression: ordinary least squares, straight run only}
+  For every moving sample $i = 1\ldots356$, with $P, Q$ from step 1 already known:
+  \[
+  s_i = b\,x_i + a + \varepsilon_i,\qquad x_i = \tfrac c2\,(P\,n_{R,i} + Q\,n_{L,i})
+  \]
+  In matrix form, 356 rows, 2 unknowns:
+  \[
+  \underbrace{\begin{bmatrix}s_1\\ \vdots\\ s_{356}\end{bmatrix}}_{\mathbf y}
+  =
+  \underbrace{\begin{bmatrix} x_1 & 1\\ \vdots & \vdots\\ x_{356} & 1\end{bmatrix}}_{A\ (356\times 2)}
+  \underbrace{\begin{bmatrix} b\\ a\end{bmatrix}}_{\mathbf x}
+  + \boldsymbol\varepsilon ,
+  \qquad
+  \hat{\mathbf x} = \arg\min_{\mathbf x}\ \lVert \mathbf y - A\mathbf x\rVert^2 = (A\T A)^{-1}A\T\mathbf y
+  \]
+  A straight-line fit of $s$ against $x$: the \textbf{slope is $b$}, the intercept $a$ is where the run starts
+  along $\mathbf u$ (nuisance). One regression on the real data, solved with \texttt{numpy.linalg.lstsq};
+  every sample has the same weight. Conditioning: $\kappa(A) = 7.0$ (3.7 with normalised columns): well
+  posed, $x$ spans 0 to 5.69.\\[3pt]
+  \textbf{Then the radii:} $\ r_R = \hat P\,\hat b,\quad r_L = \hat Q\,\hat b .$\\[3pt]
+  Residuals: sd 6.3 cm, max 18 cm, dominated by the slip at the start and the HTC along-track wobble
+  (figure, c).};
+
+\node[row, fit=(line)(reg)] (r3) {};
+
+% =============================================================== row 3b: bootstrap
+\node[box=sol, text width=406mm] (boot) at ($(r3.south west)+(0,-14mm)$) {\ttl{8. Uncertainty: moving-block bootstrap (same procedure as step 1, box 8 there)}
+  \begin{minipage}[t]{196mm}
+  The regression of box 7 is done \textbf{once} on the real data and gives $\hat b$; the bootstrap does not
+  change it, it measures how much it would change if the experiment were repeated. In each of the
+  $B = \hc{1000}$ resamples (seed \hc{0}) every bag is rebuilt from blocks of \hc{20} consecutive HTC samples
+  (2 s) drawn with repetition, and \textbf{steps 1 and 2 are redone together} (the script redoes steps
+  1--5): so $b^*_\ell$ also contains the uncertainty of $P$ and $Q$. The 95\% CI is the 2.5 and 97.5 percentiles
+  of the 1000 values. The moving samples are re-selected inside every resample.
+  \end{minipage}\hspace{8mm}%
+  \begin{minipage}[t]{196mm}
+  \textbf{Where the uncertainty comes from.} Repeating only step 2 with $P, Q$ fixed gives a spread of $b$ of
+  1.00\% (relative sd); redoing both steps gives 1.03\%. So it comes almost all from the straight run
+  (one 5 m run, HTC wobble), not from step 1. $b$ and $\bar r$ move together (correlation 0.999), which is why
+  their ratio, the heading per tick, stays fixed.\\[2pt]
+  \textbf{Not included:} the start slip (box 5.2, up to +1\%) and any Vive scale error (box 5.4).
+  \end{minipage}};
+
+\node[row, fit=(boot)] (r3b) {};
+
+% =============================================================== row 4: solution + figure
+\node[box=sol, text width=130mm] (sol) at ($(r3b.south west)+(0,-14mm)$) {\ttl{9. Solution of step 2}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+   & estimate & 95\% CI & rel.\ sd \\
+  \midrule
+  $b$ & \textbf{0.89987 m} & [0.88319, 0.91983] & 1.03\% \\
+  $r_R = P\,b$ & \textbf{0.08838 m} & [0.08663, 0.09034] & 1.05\% \\
+  $r_L = Q\,b$ & \textbf{0.08882 m} & [0.08727, 0.09072] & 1.02\% \\
+  $\bar r = (r_R + r_L)/2$ & \textbf{0.08860 m} & [0.08693, 0.09047] & 1.03\% \\
+  $a$ & \multicolumn{2}{l}{$-2.549$ m \quad nuisance: not used} & \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize rel.\ sd = standard deviation of the 1000 bootstrap estimates / estimate.}\\[4pt]
+  \textbf{Against the nominal values} ($r = 0.088$, $b = 0.88$): $b$ is \textbf{2.3\% larger}, and the CI
+  just excludes 0.88. Part of it may be wheel scrubbing in the spin, which enters $b$ through step 1 (an
+  \emph{effective} $b$, what the filter needs). $\bar r$ is 0.7\% larger, and the CI includes 0.088: the
+  radius is compatible with the nominal one.\\[3pt]
+  \textbf{Sensitivity} (not in the CI):\\[1pt]
+  \begin{tabular}{@{}lll@{}}
+  \toprule
+  variant & $b$ [m] & change \\
+  \midrule
+  as estimated & 0.89987 & -- \\
+  midpoint instead of tracker & 0.90025 & +0.04\% \\
+  first 1 s of motion dropped & 0.90401 & +0.46\% \\
+  first 3 s dropped & 0.90924 & +1.04\% \\
+  first 5 s dropped & 0.90938 & +1.06\% \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  The start slip is the largest known systematic effect: a cleaner straight run (smooth start, longer,
+  repeated) would settle it.};
+
+\node[anchor=north west, inner sep=0pt] (fig) at ($(sol.north east)+(6mm,0)$)
+  {\includegraphics[width=272mm]{figures/step2_distance_fit.png}};
+\node[anchor=north west, align=left, text width=272mm, font=\footnotesize] (figcap) at ($(fig.south west)+(0,-1mm)$)
+  {\textbf{How to read it.}
+  \textbf{(a)} The 356 tracker positions seen from above (grey) and the PCA line (blue) with its direction
+  $\mathbf u$ and the centre $\bar{\mathbf p}$; the robot moves from bottom right to top left. The points stay within a
+  few cm of the line: it is really straight.
+  \textbf{(b)} The regression of box 7: each grey point is one HTC sample, with the encoder quantity $x_i$ on
+  the horizontal axis and the HTC distance $s_i$ on the vertical axis. The blue line is the fit; its
+  \textbf{slope is $b$}. If the encoders and the HTC agreed perfectly the points would lie on the line.
+  \textbf{(c)} Residuals: HTC minus fit. At the start (shaded) the slip moves the encoders ahead of the HTC,
+  then the residual swings by $\pm$10--18 cm with the HTC along-track wobble; sd 6.3 cm.
+  \textbf{(d)} The 1000 bootstrap values of $b$ (blue), the estimate (black), the 95\% CI (light band) and the
+  old nominal 0.88 (orange), just outside.};
+
+\node[row, fit=(sol)(fig)(figcap)] (r4) {};
+
+% =============================================================== row 5: where it is used
+\node[box=use, text width=406mm] (use) at ($(r4.south west)+(0,-14mm)$) {\ttl{10. From step 2 to the values in use: is this really what runs?}
+  Step 2 is the step that turns the ratios of step 1 into lengths: $b = 0.89987$, $r_R = 0.098210 \times 0.89987 =
+  \mathbf{0.08838}$ m, $r_L = 0.098704 \times 0.89987 = \mathbf{0.08882}$ m, mean $\bar r = \mathbf{0.08860}$ m.\\[4pt]
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}p{78mm}p{92mm}p{110mm}p{110mm}@{}}
+  \toprule
+  where & values & check & verdict \\
+  \midrule
+  \texttt{mads.ini} \texttt{[async\_fusion]} (our plugin) &
+  \ini{wheel\_radius = 0.0886}, \ini{wheel\_base = 0.8999} &
+  $\bar r = 0.08860$ and $b = 0.89987$, rounded to 4 digits (0.0886 vs 0.088598: $-0.002\%$) &
+  \ok\ step 2 values; one radius only, so the wheel mismatch of step 1 is not used (see step 1 board) \\
+  \texttt{mads.ini} \texttt{[odometry\_to\_path\_filter]} (dead reckoning) &
+  \ini{wheel\_radius\_right = 0.08838}, \ini{wheel\_radius\_left = 0.08882}, \ini{wheel\_distance = 0.8999} &
+  $r_R$, $r_L$, $b$ as estimated &
+  \ok\ full result used \\
+  \texttt{mads.ini} \texttt{[fuse\_filter]} (colleague's plugin) &
+  \ini{wheel\_radius = 0.0886}, \ini{wheel\_base = 0.8999} &
+  same as \texttt{async\_fusion} &
+  \ok \\
+  \texttt{Robot Parameters Calibration/calibration\_output.txt}, report table 1 &
+  $r_R = 0.08838$, $r_L = 0.08882$, $b = 0.89987$, CIs as in box 9 &
+  recomputed for this board with the same code, bags and seed: identical &
+  \ok \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{What an error here would do in the filter.} Since $\bar r$ and $b$ move together, a wrong step 2 makes
+  the encoder \emph{distance} (speed) wrong by the same percentage but leaves the encoder \emph{heading}
+  unchanged. With the sensitivity of box 9 (up to +1\%), the odometry distance could be off by about 1 cm
+  per metre, which the HTC correction of \texttt{async\_fusion} removes.};
+
+% =============================================================== arrows between rows
+\draw[arr] (r1.south) -- node[lab, right=2pt] {356 pairs $(\mathbf p_{\mathrm{raw},i},\ n_{R,i},\ n_{L,i})$ $+$ $P, Q$ from step 1} (r1.south |- r2.north);
+\draw[arr] (r2.south) -- node[lab, right=2pt] {linear model $s = b\,x + a$} (r2.south |- r3.north);
+\draw[arr] (r3.south) -- node[lab, right=2pt] {$\hat b$ (estimate, once) $+$ the same fit to repeat} (r3.south |- r3b.north);
+\draw[arr] (r3b.south) -- node[lab, right=2pt] {95\% CI} (r3b.south |- r4.north);
+\draw[arr] (r4.south) -- node[lab, right=2pt] {$b$, $r_R$, $r_L$ $\to$ \texttt{mads.ini}} (r4.south |- use.north);
+
+\end{tikzpicture}
+\end{document}

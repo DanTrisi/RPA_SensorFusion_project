@@ -1,0 +1,7 @@
+s_L/s_R = 0.1359 -> ICR 0.5915 m left of the midpoint (encoders, b = 0.8999)
+d_x [m]              0.5285  95% CI [0.5237, 0.5335]  sd 0.0025
+d_y [m]              0.3960  95% CI [0.3912, 0.4019]  sd 0.0028
+alpha circle [deg]   7.1059  95% CI [6.2735, 7.9385]  sd 0.4181
+rho HTC [m]          0.6057  95% CI [0.5969, 0.6154]  sd 0.0047
+alpha straight 6.20 +- 0.44, circle 7.11 +- 0.42 deg: difference 1.5 sigma
+inverse-variance mean: alpha = 6.68 +- 0.30 deg = 0.1166 rad

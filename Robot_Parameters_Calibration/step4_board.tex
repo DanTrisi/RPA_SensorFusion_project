@@ -1,0 +1,321 @@
+% Calibration board, step 4: mounting yaw alpha of the HTC tracker (straight run), with the 4b combination.
+% Numbers recomputed with scripts/calibrate_odometry.py on the 15/12/2026 bags, seed 0, B = 1000.
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration, Step 4: mounting yaw of the HTC tracker from the straight run};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$)
+  {Goal: estimate $\alpha$, the angle between the $x$ axis of the HTC tracker and the forward direction of the robot,
+  so that the robot heading is $\theta = \psi + \alpha$. The HTC yaw $\psi$ alone is \emph{not} the heading: the tracker is
+  mounted turned by a few degrees. This step uses \textbf{only the HTC} of the straight run (the same samples and line as
+  step 2); step 4b (circle bag) is an independent cross-check, and the value in use is the mean of the two.\\[2pt]
+  Code: \texttt{scripts/calibrate\_odometry.py}, function \texttt{estimate()} (block ``4.''); step 4b in \texttt{scripts/check\_alpha\_circle.py}.
+  \quad \hc{red} = constant fixed in the code \quad \ini{blue} = key in \texttt{mads.ini}};
+
+% =============================================================== in short
+\node[box=gn, text width=406mm, line width=1.6pt] (glance) at ($(sub.south west)+(0,-6mm)$) {\ttl{In short: what step 4 does}
+  \begin{minipage}[t]{392mm}\begin{enumerate}\setlength{\itemsep}{1pt}
+    \item Use the \textbf{straight-run bag} again: the same 356 moving samples and the same PCA line $\mathbf u$ as step 2.
+    \item The robot drives along the line, so its heading is the line direction $\varphi = \operatorname{atan2}(u_y, u_x)$.
+    \item The HTC yaw $\psi$ is the direction of the tracker's $x$ axis, and $\theta = \psi + \alpha$.
+    \item So $\alpha$ = line direction $-$ mean of $\psi$ (circular mean). \textbf{No regression}: one difference of two angles.
+    \item Bootstrap (1000 resamples of 2 s blocks) for the 95\% interval.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $\alpha_S = 6.20^\circ$, 95\% CI $[5.48^\circ,\ 7.22^\circ]$. With step 4b ($7.11^\circ$, circle): $\alpha = 6.68^\circ = 0.1166$ rad, the value in use.\end{minipage}};
+
+% =============================================================== row 0: notation
+\node[box=prv, text width=406mm] (nota) at ($(glance.south west)+(0,-8mm)$) {\ttl{0. Notation (every symbol on this board)}
+  \footnotesize\renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  \mathbf p_{\mathrm{raw},i} & horizontal position of the HTC tracker at sample $i$ (\texttt{H[0:2, 3]}) & m & arena frame, \texttt{Htracker\_raw} \\
+  R_i,\ R_{rc} & upper-left $2\times2$ block of the rotation of \texttt{H}; element row $r$ column $c$ from 0 & -- & orientation of the tracker \\
+  \psi_i & HTC yaw: direction of the tracker $x$ axis, $\operatorname{atan2}(R_{10}, R_{00})$, unwrapped & rad & shown in degrees \\
+  \theta & robot heading: direction of the robot $x$ axis (forward) & rad & what the filter estimates \\
+  \alpha & \textbf{mounting yaw}: $\theta = \psi + \alpha$ (counter-clockwise from tracker $x$ to robot $x$) & rad & \textbf{the unknown of step 4} \\
+  \alpha_S,\ \alpha_C & $\alpha$ from the straight run (this step) and from the circle (step 4b) & rad & 6.20$^\circ$, 7.11$^\circ$ \\
+  \mathbf u,\ \varphi & unit vector of the PCA line of the run (step 2, box 6), and its direction $\operatorname{atan2}(u_y, u_x)$ & --, rad & $\varphi = 129.36^\circ$ \\
+  \bar\psi & circular mean of $\psi_i$: $\arg\big(\frac1n\sum_i e^{\mathrm i\psi_i}\big)$ & rad & $123.16^\circ$ \\
+  \bottomrule
+  \end{tabular}\hspace{6mm}%
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  i,\ n & index of the moving HTC samples, $n = 356$ (step 2, box 3) & -- & $t$ = 6.1 \ldots 41.7 s \\
+  t & time from \texttt{timestamp.\$date}, from the start of the bag & s & robot clock \\
+  \alpha_i & $\varphi - \psi_i$: the angle seen by one sample (only for the plots and checks) & deg & sd 2.45$^\circ$ \\
+  \mathbf d & HTC lever arm, tracker frame (step 3) & m & $[0.5285, 0.3960]$ \\
+  n_R,\ n_L,\ r_R,\ r_L,\ b & encoder counts, wheel radii, wheel base (steps 1--2) & tick, m & only in the checks of box 5 \\
+  \sigma_S,\ \sigma_C & standard deviations of $\alpha_S$, $\alpha_C$ (from the 95\% CI: half width / 1.96) & deg & 0.44$^\circ$, 0.42$^\circ$ \\
+  B,\ \ell,\ \alpha^*_\ell & number of bootstrap resamples (not $b$!); resample index; $\alpha$ on resample $\ell$ & -- & $B = 1000$, box 8 \\
+  R_z(\cdot) & 2D rotation by an angle & -- & \\
+  \bottomrule
+  \end{tabular}};
+
+% =============================================================== row 1: data
+\node[box=htc, text width=128mm] (bags) at ($(nota.south west)+(0,-8mm)$) {\ttl{1. Data: one bag, the straight run}
+  \texttt{giro\_15\_15.bag}, 15/12/2026, set points (sx, dx) = (15, 15): both wheels at the same speed, the robot
+  drives straight. The same bag and samples as step 2.\\[4pt]
+  \begin{tabular}{@{}ll@{}}
+  \toprule
+  duration / HTC samples & 41.7 s / 417 \\
+  standstill at the start & 6.1 s (61 samples, dropped) \\
+  moving samples & \textbf{356} \\
+  path length / width & 4.95 m / perpendicular sd 1.7 cm \\
+  line direction $\varphi$ & $129.36^\circ$ \\
+  mean HTC yaw $\bar\psi$ & $123.16^\circ$ \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  Why a straight run: it is the only manoeuvre where the direction of travel, measured from the
+  positions, \emph{is} the heading, independently of the yaw.};
+
+\node[box=enc, text width=118mm] (msgs) at ($(bags.north east)+(6mm,0)$) {\ttl{2. Messages and fields used}
+  \textbf{\texttt{htc}} (10 Hz): \texttt{Htracker\_raw.pose.H} ($4\times4$):
+  \begin{itemize}\itemsep0pt
+  \item position $\mathbf p_{\mathrm{raw}}$ = \texttt{H[0:2, 3]} $\to$ the line, $\varphi$;
+  \item rotation \texttt{H[0:2, 0:2]} $\to$ yaw $\psi = \operatorname{atan2}(\texttt{H[1,0]}, \texttt{H[0,0]})$;
+  \item \texttt{n\_lighthouses} (quality filter).
+  \end{itemize}
+  \textbf{time}: \texttt{timestamp.\$date} written on the robot.\\[3pt]
+  \textbf{\texttt{driver}}: only to find the moving samples (box 3) and in the checks.\\[3pt]
+  \textit{Not used}: \texttt{calibrated\_imu}. The yaw of \texttt{Htracker} is identical to that of \texttt{Htracker\_raw}
+  (difference 0 in every message): the robot applies \emph{no} yaw offset.};
+
+\node[box=prv, text width=150mm] (pre) at ($(msgs.north east)+(6mm,0)$) {\ttl{3. Pre-processing (\texttt{load()}, \texttt{moving()})}
+  \textbf{3.1 HTC quality and time span:} as in steps 1--3 (\texttt{n\_lighthouses} $\ge \hc{4}$, inside the
+  driver and gyro time span).\\[3pt]
+  \textbf{3.2 Yaw:} $\psi_i = \operatorname{atan2}(R_{10}, R_{00})$, then \texttt{np.unwrap} in time.\\[3pt]
+  \textbf{3.3 Moving samples (same as step 2):} encoder speed with the nominal radius, kept where the
+  midpoint moves more than \hc{1 mm} per sample $\to$ the 6.1 s at standstill are dropped.\\[3pt]
+  \textbf{3.4 Line:} PCA of the 356 positions (step 2, box 6): centre, first principal direction $\mathbf u$,
+  oriented from the first to the last sample.\\[3pt]
+  Result: one direction $\varphi$ and 356 yaws $\psi_i$.};
+
+\node[row, fit=(bags)(msgs)(pre)] (r1) {};
+
+% =============================================================== row 2: model + assumptions
+\node[box=mod, text width=200mm] (model) at ($(r1.south west)+(0,-14mm)$) {\ttl{4. Model: two angles of the same rigid body}
+  The tracker is fixed on the robot, so its $x$ axis makes a constant angle with the robot $x$ axis:
+  \[
+  \theta = \psi + \alpha .
+  \]
+  On a straight run without side slip the robot moves along its own $x$ axis, so the direction of
+  travel \emph{is} the heading: $\theta = \varphi$ (constant). Averaging over the moving samples:
+  \[
+  \hat\alpha_S = \varphi - \bar\psi ,\qquad \bar\psi = \arg\Big(\frac1n\sum_{i=1}^{n} e^{\,\mathrm i\,\psi_i}\Big),
+  \]
+  wrapped to $(-180^\circ, 180^\circ]$. The two angles come from \textbf{different parts of the same message}:
+  $\varphi$ from the positions, $\bar\psi$ from the rotation.\\[4pt]
+  \fcolorbox{modD}{white}{\parbox{192mm}{\textbf{Why steps 1--3 do not need $\alpha$.} Step 1 uses yaw \emph{changes}: the constant
+  $\alpha$ goes into the start headings $a_j$. Step 2 uses distances, step 3 the tracker frame ($\mathbf p_m = \mathbf p_{\mathrm{raw}} - R\,\mathbf d$
+  needs only $R$). Step 5 uses yaw changes too. $\alpha$ is needed only where an \textbf{absolute heading} is
+  needed: in the filter, which compares the HTC heading with the heading of the encoders and gyro.\\[2pt]
+  \textbf{Why a circular mean.} A plain mean of angles fails near $\pm180^\circ$ (179$^\circ$ and $-179^\circ$ average to 0$^\circ$). Here
+  $\psi \approx 123^\circ$, so both give the same (123.160 against 123.159$^\circ$); the circular one is safe for any direction.}}};
+
+\node[box=ass, text width=200mm] (ass) at ($(model.north east)+(6mm,0)$) {\ttl{5. Assumptions (and how they are checked)}
+  \textbf{5.1 No side slip:} the robot moves along its own $x$ axis. \emph{Check}: the path stays on the line
+  (perpendicular sd 1.7 cm over 4.95 m). Not testable directly: a constant crab angle would go into $\alpha$.\\[2pt]
+  \textbf{5.2 Constant heading.} \warn\ Not exactly: the encoders see $-1.47^\circ$ over the run, and the
+  line of each half turns by $-1.8^\circ$ (130.06$^\circ$ $\to$ 128.24$^\circ$). The method averages both angles
+  over the same samples, so a slow turn cancels to first order. But the HTC yaw of the two halves moves
+  the \emph{other} way, $+1.0^\circ$ (122.65$^\circ$ $\to$ 123.67$^\circ$): each half alone gives $\alpha$ = 7.41$^\circ$ and 4.57$^\circ$
+  (figure c). The HTC yaw has a slow error of $\pm1.5^\circ$ that does not average out in 35 s.\\[2pt]
+  \textbf{5.3 Tracker path = midpoint path.} With a constant heading $R\,\mathbf d$ is constant and both lines are
+  parallel. \emph{Check}: the line of the midpoint ($\mathbf p_{\mathrm{raw}} - R\,\mathbf d$, step 3) gives 6.217$^\circ$ (+0.014$^\circ$). \ok\\[2pt]
+  \textbf{5.4 HTC yaw noise.} At standstill (first 6 s) the yaw sd is 0.15$^\circ$; while moving it is 2.45$^\circ$,
+  autocorrelated (0.88 at 0.1 s, 0.48 at 2 s). It comes from the motion (the tracker rocks: tilt 3--17$^\circ$,
+  mean 8.5$^\circ$), not from the lighthouses $\Rightarrow$ block bootstrap, and longer blocks (box 8).\\[2pt]
+  \textbf{5.5 Tilt.} $\psi$ is the yaw of the tracker $x$ axis projected on the floor ($x$ axis 5.6$^\circ$ above it on
+  average). A fixed tilt gives a constant shift, absorbed into $\alpha$; the rocking is in 5.4.\\[2pt]
+  \textbf{5.6 Start slip} (step 2, box 9): dropping the first 1/2/3/5 s of motion gives 6.30/6.32/6.33/6.53$^\circ$
+  (+0.1 to +0.3$^\circ$). \ok};
+
+\node[row, fit=(model)(ass)] (r2) {};
+
+% =============================================================== row 3: computation + checks
+\node[box=reg, text width=200mm] (reg) at ($(r2.south west)+(0,-14mm)$) {\ttl{6. Computation: no regression, a difference of two means}
+  \textbf{6.1 Line direction} (step 2, box 6): $\mathbf c = \frac1n\sum_i \mathbf p_{\mathrm{raw},i}$; SVD of the $n\times2$ matrix of rows
+  $(\mathbf p_{\mathrm{raw},i} - \mathbf c)\T$; $\mathbf u$ = first right singular vector, sign such that
+  $(\mathbf p_{\mathrm{raw},n} - \mathbf p_{\mathrm{raw},1})\cdot\mathbf u > 0$:
+  \[ \varphi = \operatorname{atan2}(u_y, u_x) = 129.36^\circ . \]
+  This is a total-least-squares line (it minimises the perpendicular distances), the only ``fit'' in this step.\\[3pt]
+  \textbf{6.2 Mean yaw:} $\bar\psi = \arg\big(\frac1n\sum_i e^{\mathrm i\psi_i}\big) = 123.16^\circ$.\\[3pt]
+  \textbf{6.3 Difference:} $\hat\alpha_S = \varphi - \bar\psi = 6.20^\circ = 0.1083$ rad, wrapped with
+  $\operatorname{atan2}(\sin, \cos)$.\\[3pt]
+  Equivalently, $\hat\alpha_S$ is the circular mean of $\alpha_i = \varphi - \psi_i$ (figure c: mean 6.20$^\circ$,
+  sd 2.45$^\circ$, from $-2.2$ to $12.0^\circ$). With independent noise the standard error would be
+  $2.45/\sqrt{356} = 0.13^\circ$; the autocorrelation makes it 3.5 to 6 times larger (box 8).};
+
+\node[box=reg, text width=200mm] (chk) at ($(reg.north east)+(6mm,0)$) {\ttl{7. Other ways to measure the same angle}
+  Every row uses the same 356 samples; only the direction of travel or the mean changes.\\[3pt]
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabular}{@{}p{110mm}rl@{}}
+  \toprule
+  variant & $\alpha$ [deg] & note \\
+  \midrule
+  PCA line of the tracker (\textbf{used}) & \textbf{6.20} & \\
+  PCA line of the midpoint $\mathbf p_{\mathrm{raw}} - R\,\mathbf d$ & 6.22 & lever arm irrelevant \\
+  chord first $\to$ last sample & 5.89 & uses only 2 points \\
+  direction of the 1 s displacements, sample by sample & 5.46 & sd 8.2$^\circ$, too noisy \\
+  first half / second half (2.4 m / 2.5 m) & 7.41 / 4.57 & slow yaw error, 5.2 \\
+  without the first 1, 2, 3, 5 s of motion & 6.30 \ldots 6.53 & start slip, 5.6 \\
+  \midrule
+  \textbf{step 4b}: circle bag, from the ICR (independent) & \textbf{7.11} & [6.27, 7.94] \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{Reading.} All variants agree within about 1$^\circ$, except the halves: 35 s of straight run are
+  enough for the mean, but the HTC yaw drifts by $\pm1.5^\circ$ on a 20 s scale. That is why a second,
+  independent estimate (step 4b) is worth having.};
+
+\node[row, fit=(reg)(chk)] (r3) {};
+
+% =============================================================== row 3b: bootstrap
+\node[box=sol, text width=406mm] (boot) at ($(r3.south west)+(0,-14mm)$) {\ttl{8. Uncertainty: moving-block bootstrap (same procedure as step 1, box 8 there)}
+  \begin{minipage}[t]{196mm}
+  $\hat\alpha_S$ is computed \textbf{once} on the real data (box 6). In each of the $B = \hc{1000}$ resamples (seed \hc{0})
+  the straight run is rebuilt from blocks of \hc{20} consecutive HTC samples (2 s) drawn with repetition, the
+  moving samples are selected again, and line, mean yaw and difference are redone. The 95\% CI is
+  the 2.5 and 97.5 percentiles: \textbf{[5.48$^\circ$, 7.22$^\circ$]}, sd 0.46$^\circ$.\\[2pt]
+  (The script redoes steps 1--5 in each resample; step 4 depends only on the straight run.)
+  \end{minipage}\hspace{8mm}%
+  \begin{minipage}[t]{196mm}
+  \textbf{Block length.} \warn\ The yaw error is correlated over more than 2 s (5.4), so 2 s blocks
+  underestimate the spread:\\[2pt]
+  \begin{tabular}{@{}lll@{}}
+  \toprule
+  block & 95\% CI & sd \\
+  \midrule
+  2 s (used) & [5.48$^\circ$, 7.22$^\circ$] & 0.46$^\circ$ \\
+  5 s & [5.19$^\circ$, 7.64$^\circ$] & 0.64$^\circ$ \\
+  10 s & [5.18$^\circ$, 8.02$^\circ$] & 0.74$^\circ$ \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  With $\sigma_S = 0.74^\circ$ the combined $\alpha$ (box 9) would be 6.89$^\circ$ instead of 6.68$^\circ$: 0.2$^\circ$, 3.6 mm per metre.
+  \end{minipage}};
+
+\node[row, fit=(boot)] (r3b) {};
+
+% =============================================================== row 4: solution + figure
+\node[box=sol, text width=130mm] (sol) at ($(r3b.south west)+(0,-14mm)$) {\ttl{9. Solution of step 4 (and combination with 4b)}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+   & estimate & 95\% CI & $\sigma$ \\
+  \midrule
+  $\alpha_S$ (straight, step 4) & 6.20$^\circ$ & [5.48, 7.22]$^\circ$ & 0.44$^\circ$ \\
+  $\alpha_C$ (circle, step 4b) & 7.11$^\circ$ & [6.27, 7.94]$^\circ$ & 0.42$^\circ$ \\
+  \midrule
+  $\alpha$ \textbf{combined} & \textbf{6.68$^\circ$} & $\pm 0.60^\circ$ & 0.30$^\circ$ \\
+   & \textbf{= 0.1166 rad} & & \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize $\sigma$ = half width of the 95\% CI / 1.96.}\\[4pt]
+  \textbf{Combination.} The two estimates are independent (different bags, different principle: direction of
+  travel against position of the ICR) and differ by 0.9$^\circ$ = 1.5 $\sigma$, so they agree. Inverse-variance mean:
+  \[
+  \alpha = \frac{\alpha_S/\sigma_S^2 + \alpha_C/\sigma_C^2}{1/\sigma_S^2 + 1/\sigma_C^2},\qquad
+  \sigma = \big(1/\sigma_S^2 + 1/\sigma_C^2\big)^{-1/2} .
+  \]
+  \textbf{Meaning}: the robot points 6.7$^\circ$ counter-clockwise from the tracker $x$ axis.\\[3pt]
+  \textbf{Sensitivity}: 0.5$^\circ$ of $\alpha$ moves the position by about 9 mm per metre travelled, below the HTC
+  noise. Ignoring $\alpha$ (the robot's \texttt{Htracker}) gives 11.7 cm per metre.};
+
+\node[anchor=north west, inner sep=0pt] (fig) at ($(sol.north east)+(6mm,0)$)
+  {\includegraphics[width=272mm]{figures/step4_mounting_yaw.png}};
+\node[anchor=north west, align=left, text width=272mm, font=\footnotesize] (figcap) at ($(fig.south west)+(0,-1mm)$)
+  {\textbf{How to read it.}
+  \textbf{(a)} The straight run from above: tracker positions (light grey at standstill, dark grey moving), the PCA line
+  (blue, the direction of travel $\varphi$), and the tracker $x$ axis (orange arrows, yaw $\psi_i$): they are turned by $\alpha \approx 6^\circ$
+  clockwise from the line.
+  \textbf{(b)} The two angles over time: the HTC yaw (orange), its mean while moving (dashed) and the line direction
+  (blue, one number); the gap is $\alpha$. Grey: standstill, yaw steady to 0.15$^\circ$; the spike at 10 s is the start.
+  \textbf{(c)} The gap sample by sample, $\varphi - \psi_i$: it wanders by $\pm4^\circ$ on a 10--20 s scale (black, 2 s mean), so each
+  half gives a different value (green).
+  \textbf{(d)} The 1000 bootstrap values of $\alpha_S$ with the 95\% CI, the independent step 4b estimate (orange) and the
+  combined value in use (green).};
+
+\node[row, fit=(sol)(fig)(figcap)] (r4) {};
+
+% =============================================================== row 5: where it is used
+\node[box=use, text width=406mm] (use) at ($(r4.south west)+(0,-14mm)$) {\ttl{10. From step 4 to the values in use: is this really what runs?}
+  The HTC gives the robot heading only after $\theta = \psi + \alpha$ with $\alpha = 0.1166$ rad (the combined value, not $\alpha_S$ alone).\\[4pt]
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}p{78mm}p{92mm}p{120mm}p{100mm}@{}}
+  \toprule
+  where & values & check & verdict \\
+  \midrule
+  \texttt{mads.ini} \texttt{[async\_fusion]} (our plugin) &
+  \ini{htc.yaw\_offset = 0.1166} &
+  \texttt{yaw = wrap\_pi(yaw + \_htc\_yaw\_offset)} in \texttt{async\_fusion.cpp}; unit test ``heading = tracker yaw + yaw\_offset'' &
+  \ok\ combined value \\
+  \texttt{mads.ini} \texttt{[rerun\_sink]} (viewer) &
+  \ini{htc\_yaw\_offset = 0.1166} &
+  heading of the orange ``htc, corrected'' track &
+  \ok \\
+  \texttt{mads.ini} \texttt{[odometry\_to\_path\_filter]} &
+  \ini{htc\_yaw\_offset = 0.1166} &
+  initial heading of the dead reckoning &
+  \ok \\
+  \texttt{mads.ini} \texttt{[fuse\_filter]} (colleague's plugin) &
+  reads the yaw of \texttt{Htracker} &
+  no key for a yaw offset: it uses $\theta = \psi$ &
+  \warn\ 6.7$^\circ$ heading bias \\
+  the robot itself (\texttt{Htracker} field) &
+  yaw of \texttt{Htracker} = yaw of \texttt{Htracker\_raw} &
+  no offset applied (box 2) &
+  \warn\ worth fixing at the source \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{What it does in the filter.} The HTC heading corrects the heading integrated from encoders and gyro. With $\alpha = 0$ the
+  correction pulls the heading 6.7$^\circ$ off; the robot then drives ``sideways'' with respect to the HTC positions, 11.7 cm per
+  metre, and the position correction fights the heading correction. With $\alpha$ the remaining error is the HTC yaw noise (box 5.4).};
+
+% =============================================================== arrows between rows
+\draw[arr] (r1.south) -- node[lab, right=2pt] {line direction $\varphi$ and 356 yaws $\psi_i$} (r1.south |- r2.north);
+\draw[arr] (r2.south) -- node[lab, right=2pt] {$\hat\alpha_S = \varphi - \bar\psi$} (r2.south |- r3.north);
+\draw[arr] (r3.south) -- node[lab, right=2pt] {$\hat\alpha_S$ (once) $+$ the same computation to repeat} (r3.south |- r3b.north);
+\draw[arr] (r3b.south) -- node[lab, right=2pt] {95\% CI, $\sigma_S$} (r3b.south |- r4.north);
+\draw[arr] (r4.south) -- node[lab, right=2pt] {$\alpha$ (combined with 4b) $\to$ \texttt{mads.ini}} (r4.south |- use.north);
+
+\end{tikzpicture}
+\end{document}

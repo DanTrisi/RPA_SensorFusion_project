@@ -7,7 +7,10 @@ Left, one 3D view seen from above (z up):
   /world/ego/path     blue line      path estimated by the robot (ego_state x, y)
   /world/ego/pos      blue circle    current estimated position
   /world/ego/heading  blue arrow     current heading theta
-  /world/vive/...     orange         same for the Vive tracker (htc)
+  /world/vive/...     orange         same for the Vive tracker (htc): wheel midpoint computed from
+                                     Htracker_raw with htc_lever_arm / htc_yaw_offset
+  /world/vive_robot/...  brown       same topic htc, but the robot's own Htracker (its hardcoded
+                                     lever arm [0.670, 0.31742], no yaw offset): uncorrected HTC
   /world/odom/...     cyan           same for the encoder odometry (odom_path)
   /world/fuse_filter/...   magenta   same for the colleague's fuse_filter plugin (ego_state_2)
   /world/async_fusion/...  red       same for the async_fusion plugin (ego_state_1), drawn only
@@ -37,7 +40,12 @@ Section [rerun_sink] in mads.ini:
   window       = 10        width of the moving window of the plots [s]
   arrow_length = 0.3       heading arrow length [m]
   output       = ""        "" -> spawn the viewer; "file.rrd" -> save to file instead
-  show_vive    = true      false: "htc" is read only for the lighthouses, no orange track
+  show_vive    = true      false: no orange track (corrected HTC)
+  show_vive_robot = true   false: no brown track (robot's Htracker, uncorrected). With both false
+                           "htc" is read only for the lighthouses
+  htc_lever_arm  = [0.5285, 0.3960]  wheel midpoint of the orange track from Htracker_raw, as in
+  htc_yaw_offset = 0.1166            async_fusion (htc.lever_arm, htc.yaw_offset); defaults
+                                     [0.670, 0.31742] and 0 = the robot's Htracker
   room         = {x = [-3, 3], y = [-3, 3]}   optional: room walls [m], arena frame
 
 Why rerun_venv: `mads python` uses the PC's Python and puts a venv at the END
@@ -58,6 +66,7 @@ rr = None  # rerun module, imported in setup() after fixing sys.path otw it impo
 
 # RGB colors in the format accepted by Rerun
 BLUE, ORANGE, GREEN = [30, 110, 255], [255, 140, 0], [0, 200, 0]
+BROWN = [150, 90, 30]
 CYAN, MAGENTA, RED = [0, 190, 200], [230, 0, 180], [220, 30, 30]
 
 
@@ -67,11 +76,30 @@ def _ego_pose(d):
     return s["x"], s["y"], s["theta"]
 
 
-# utility function that extracts the pose from the messages of the topic "htc"
+# HTC mounting (htc_lever_arm, htc_yaw_offset in [rerun_sink]); defaults = the robot's
+# Htracker. Set in setup().
+_LEVER = [0.670, 0.31742]
+_YAW_OFFSET = 0.0
+
+
+# utility function that extracts the pose from the messages of the topic "htc":
+# wheel midpoint p = p_raw - R d from Htracker_raw (the tracker), heading = yaw + offset,
+# the same computation as async_fusion (htc.lever_arm, htc.yaw_offset)
 def _vive_pose(d):
-    pose = d["Htracker"]["pose"]  # already in the ego frame (Htracker_raw is not)
-    R = pose["R"]
-    return pose["position"][0], pose["position"][1], math.atan2(R[1][0], R[0][0])
+    pose = d["Htracker_raw"]["pose"]
+    R, p = pose["R"], pose["position"]
+    dx, dy = _LEVER
+    x = p[0] - (R[0][0] * dx + R[0][1] * dy)
+    y = p[1] - (R[1][0] * dx + R[1][1] * dy)
+    return x, y, math.atan2(R[1][0], R[0][0]) + _YAW_OFFSET
+
+
+# utility function that extracts the robot's own Htracker from the messages of the topic
+# "htc": wheel midpoint with the lever arm hardcoded on the robot, heading = tracker yaw
+def _vive_robot_pose(d):
+    pose = d["Htracker"]["pose"]
+    R, p = pose["R"], pose["position"]
+    return p[0], p[1], math.atan2(R[1][0], R[0][0])
 
 
 # utility function that extracts the pose from the messages of the topic "odom_path"
@@ -95,16 +123,19 @@ def _correction_on(d):
     return d.get("correction", {}).get("on", True)
 
 
-# python dictionary of topics to be drawn in the 3D view
+# python dictionary of the tracks drawn in the 3D view, keyed by track; "topic" is the
+# topic they are read from (one topic can feed several tracks, e.g. htc)
 # optional "valid": the message is drawn only if valid(message) is true
 TRACKS = {
-    "ego_state": {"name": "ego", "color": BLUE, "pose": _ego_pose},
-    "htc": {"name": "vive", "color": ORANGE, "pose": _vive_pose},
-    "odom_path": {"name": "odom", "color": CYAN, "pose": _odom_pose},
-    "ego_state_2": {"name": "fuse_filter", "color": MAGENTA, "pose": _fused_pose},
-    "ego_state_1": {"name": "async_fusion", "color": RED, "pose": _fused_pose,
+    "ego_state": {"topic": "ego_state", "name": "ego", "color": BLUE, "pose": _ego_pose},
+    "htc": {"topic": "htc", "name": "vive", "color": ORANGE, "pose": _vive_pose},
+    "htc_robot": {"topic": "htc", "name": "vive_robot", "color": BROWN, "pose": _vive_robot_pose},
+    "odom_path": {"topic": "odom_path", "name": "odom", "color": CYAN, "pose": _odom_pose},
+    "ego_state_2": {"topic": "ego_state_2", "name": "fuse_filter", "color": MAGENTA, "pose": _fused_pose},
+    "ego_state_1": {"topic": "ego_state_1", "name": "async_fusion", "color": RED, "pose": _fused_pose,
                     "valid": _correction_on},
 }
+LABELS = {"htc": "htc, corrected", "htc_robot": "htc, robot Htracker"}
 
 # time-series plots: entity path -> (title, index of the pose component)
 # every track of TRACKS logs one line in each plot, at <path>/<track name>
@@ -184,7 +215,7 @@ def _blueprint(window, legend):
 
 def _legend(active):
     # legend entries of the 3D view, only for the subscribed tracks: (label, colour)
-    return [(f"{TRACKS[t]['name']}  ({t})", TRACKS[t]["color"]) for t in active] + [("start", GREEN)]
+    return [(f"{TRACKS[t]['name']}  ({LABELS.get(t, t)})", TRACKS[t]["color"]) for t in active] + [("start", GREEN)]
 
 
 def _log_legend(LEGEND):
@@ -237,16 +268,20 @@ def _draw_room(room):
 
 
 def setup():
-    global rr
+    global rr, _LEVER, _YAW_OFFSET
     p = mads.params
+    _LEVER = [float(v) for v in p.get("htc_lever_arm", _LEVER)]
+    _YAW_OFFSET = float(p.get("htc_yaw_offset", _YAW_OFFSET))
     rr, viewer = _import_rerun(p.get("rerun_venv", ".venv"))
     s = mads.state
     s["every"] = max(1, int(p.get("strip_every", 5)))
     s["arrow"] = float(p.get("arrow_length", 0.3))
     # only the tracks of the topics in sub_topic get a legend entry and a plot line
-    active = [t for t in TRACKS if t in p.get("sub_topic", list(TRACKS))] or list(TRACKS)
-    if not p.get("show_vive", True) and "htc" in active:
-        active.remove("htc")  # htc subscribed only for the lighthouses
+    topics = p.get("sub_topic", [t["topic"] for t in TRACKS.values()])
+    active = [k for k, t in TRACKS.items() if t["topic"] in topics] or list(TRACKS)
+    for key, flag in (("htc", "show_vive"), ("htc_robot", "show_vive_robot")):
+        if not p.get(flag, True) and key in active:
+            active.remove(key)  # htc may still be subscribed for the lighthouses
     s["arena"] = False
     s["path"] = {t: [] for t in active}
     s["count"] = 0
@@ -281,13 +316,14 @@ def setup():
     )
 
 
-def _draw_track(track, d):
+def _draw_track(key, d):
     s = mads.state
+    track = TRACKS[key]
     x, y, th = track["pose"](d)
     name, color = track["name"], track["color"]
     for plot, (_, i) in PLOTS.items():
         rr.log(f"{plot}/{name}", rr.Scalars((x, y, _wrap(th))[i]))
-    path = s["path"][mads.topic]
+    path = s["path"][key]
     path.append([x, y, 0.0])
     if len(path) == 1:  # first sample: start marker
         rr.log(
@@ -326,17 +362,22 @@ def deal_with_data():
             mads.state["arena"] = _draw_arena(d)
         except (KeyError, IndexError, TypeError):
             pass
-    if mads.topic not in mads.state["path"]:
+    keys = [k for k in mads.state["path"] if TRACKS[k]["topic"] == mads.topic]
+    if not keys:
         return
-    track = TRACKS[mads.topic]
-    if not track.get("valid", lambda _: True)(d):
-        return  # e.g. async_fusion before its HTC correction starts
     if "timecode" in d:  # robot time, seconds since midnight
         rr.set_time("time", duration=d["timecode"])
-    try:
-        _draw_track(track, d)
-    except (KeyError, IndexError, TypeError):
-        return  # message without the expected fields
+    drawn = False
+    for key in keys:
+        if not TRACKS[key].get("valid", lambda _: True)(d):
+            continue  # e.g. async_fusion before its HTC correction starts
+        try:
+            _draw_track(key, d)
+            drawn = True
+        except (KeyError, IndexError, TypeError):
+            pass  # message without the expected fields
+    if not drawn:
+        return
 
     s = mads.state
     s["count"] += 1

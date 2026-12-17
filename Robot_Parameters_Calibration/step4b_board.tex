@@ -1,0 +1,307 @@
+% Calibration board, step 4b: mounting yaw alpha from the circle bag via the ICR, and the combination with step 4.
+% Numbers recomputed with scripts/check_alpha_circle.py on the 15/12/2026 bags, seed 0, B = 1000.
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration, Step 4b: mounting yaw of the HTC tracker again, from the circle (ICR)};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$)
+  {Goal: a second, \emph{independent} estimate of the mounting yaw $\alpha$ ($\theta = \psi + \alpha$), from a different bag and a different
+  principle: not the direction of travel (step 4) but the direction of the wheel axis, found as the direction from the midpoint
+  to the instantaneous centre of rotation (ICR). The two estimates are then averaged; the mean is the value in use.\\[2pt]
+  Code: \texttt{scripts/check\_alpha\_circle.py} (whole script; $\mathbf d$ from the same fit as step 3).
+  \quad \hc{red} = constant fixed in the code \quad \ini{blue} = key in \texttt{mads.ini}};
+
+% =============================================================== in short
+\node[box=gn, text width=406mm, line width=1.6pt] (glance) at ($(sub.south west)+(0,-6mm)$) {\ttl{In short: what step 4b does}
+  \begin{minipage}[t]{392mm}\begin{enumerate}\setlength{\itemsep}{1pt}
+    \item Use the \textbf{circle bag} (\texttt{giro\_0\_15}) and only the HTC ($\mathbf p_{\mathrm{raw}}$, $R$), as in step 3.
+    \item The left wheel turns slowly at a constant ratio $q = s_L/s_R = 0.136$, so the robot turns about a \textbf{fixed point, the ICR}, on the wheel axis $\rho = \tfrac b2\tfrac{1+q}{1-q} = 0.59$ m left of the midpoint.
+    \item Same model as step 3 with the ICR in place of the midpoint: $\mathbf p_{\mathrm{raw},i} = \mathbf c + R_i\,\mathbf d_C$, \textbf{same linear fit} $\Rightarrow \mathbf d_C$.
+    \item With $\mathbf d$ from step 3: $\mathbf d - \mathbf d_C = \rho\,[-\sin\alpha,\ \cos\alpha]$ (midpoint $\to$ ICR, along the robot $y$ axis) gives $\alpha$ and $\rho$.
+    \item Combine with step 4 (independent bag and principle, they differ by 1.5$\sigma$): \textbf{inverse-variance mean}.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $\alpha_C = 7.11^\circ$ $[6.27^\circ,\ 7.94^\circ]$, $\rho = 0.606$ m (encoders 0.592). \textbf{Combined} $\alpha = 6.68^\circ \pm 0.30^\circ = 0.1166$ rad.\end{minipage}};
+
+% =============================================================== row 0: notation
+\node[box=prv, text width=406mm] (nota) at ($(glance.south west)+(0,-8mm)$) {\ttl{0. Notation (every symbol on this board)}
+  \footnotesize\renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  \mathbf p_{\mathrm{raw},i},\ R_i & tracker position and $2\times2$ rotation at sample $i$ (\texttt{Htracker\_raw}) & m, -- & arena frame \\
+  \text{ICR} & instantaneous centre of rotation: the point of the floor that stands still while the robot turns & & \\
+  \mathbf c & position of the ICR in the circle bag (unknown) & m & nuisance, $[-0.215, -0.021]$ \\
+  \mathbf d & lever arm midpoint $\to$ tracker, tracker frame (step 3, spin bag) & m & $[0.5285, 0.3960]$ \\
+  \mathbf d_C & lever arm ICR $\to$ tracker, tracker frame (fitted here) & m & $[0.6034, -0.2051]$ \\
+  \mathbf v = \mathbf d - \mathbf d_C & vector midpoint $\to$ ICR, tracker frame & m & $[-0.0749, 0.6011]$ \\
+  \rho & distance of the ICR from the midpoint, along the wheel axis, positive to the left & m & 0.606 (HTC), 0.592 (encoders) \\
+  \alpha,\ \alpha_S,\ \alpha_C & mounting yaw ($\theta = \psi + \alpha$); from the straight run (step 4); from the circle (here) & rad & shown in degrees \\
+  \bottomrule
+  \end{tabular}\hspace{6mm}%
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  s_L,\ s_R & arc length of the left and right wheel over the bag, $c\,r\,\Delta n$ & m & \\
+  q & wheel ratio $s_L/s_R = (r_L\,\Delta n_L)/(r_R\,\Delta n_R)$ & -- & 0.1359 \\
+  b,\ r_R,\ r_L & wheel base and radii (steps 1--2), only for $\rho$ from the encoders & m & \hc{0.8999, 0.08838, 0.08882} \\
+  R_z(\alpha) & 2D rotation by $\alpha$: robot frame $\to$ tracker frame & -- & \\
+  \text{robot frame} & $x$ forward, $y$ left (towards the slower wheel in this bag), origin at the midpoint & & \\
+  \sigma_S,\ \sigma_C & standard deviations of $\alpha_S$, $\alpha_C$ & deg & 0.44$^\circ$, 0.42$^\circ$ \\
+  B,\ \ell,\ \alpha^*_{C,\ell} & number of bootstrap resamples (not $b$!); resample index; $\alpha_C$ on resample $\ell$ & -- & $B = 1000$, box 8 \\
+  \kappa(A) & condition number of the regressor matrix & -- & box 6 \\
+  \bottomrule
+  \end{tabular}};
+
+% =============================================================== row 1: data
+\node[box=htc, text width=128mm] (bags) at ($(nota.south west)+(0,-8mm)$) {\ttl{1. Data: the circle bag (+ the spin for $\mathbf d$)}
+  \texttt{giro\_0\_15.bag}, 15/12/2026, set points (sx, dx) = (0, 15): the left wheel is commanded still, the right one
+  forward, so the robot drives a circle turning left.\\[4pt]
+  \begin{tabular}{@{}ll@{}}
+  \toprule
+  duration / HTC samples & 95.1 s / \textbf{951} \\
+  standstill & none \\
+  $\Delta n_L$, $\Delta n_R$ & $+13\,669$, $+101\,089$ tick \\
+  HTC yaw change & $+13.20$ rad = \textbf{2.10 turns} \\
+  one turn & 45.3 s \\
+  wheel ratio $q$ & 0.136 (the left wheel is \emph{not} still) \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  Also \texttt{giro\_-15\_15.bag} (spin, 1094 samples): only to fit $\mathbf d$ as in step 3.\\[2pt]
+  Why a circle: the ICR is still and lies on the wheel axis, so it marks the robot $y$ axis.};
+
+\node[box=enc, text width=118mm] (msgs) at ($(bags.north east)+(6mm,0)$) {\ttl{2. Messages and fields used}
+  \textbf{\texttt{htc}} (10 Hz), \texttt{Htracker\_raw.pose}:
+  \begin{itemize}\itemsep0pt
+  \item \texttt{position[0:2]} $\to \mathbf p_{\mathrm{raw}}$;
+  \item \texttt{R[0:2][0:2]} $\to R$ (identical to the blocks of \texttt{H} used in steps 1--4: difference 0 in every message);
+  \item \texttt{n\_lighthouses} (quality filter).
+  \end{itemize}
+  \textbf{\texttt{driver}}: \texttt{encoders.left}, \texttt{encoders.right}, only for $q$ and $\rho$ from the encoders (a check).\\[3pt]
+  \textit{Not used}: time stamps (each HTC sample is used on its own, no alignment), \texttt{calibrated\_imu},
+  \texttt{Htracker}.};
+
+\node[box=prv, text width=150mm] (pre) at ($(msgs.north east)+(6mm,0)$) {\ttl{3. Pre-processing (\texttt{load()})}
+  \textbf{3.1 HTC quality:} drop samples with \texttt{n\_lighthouses} $< \hc{4}$ (none in these two bags).\\[3pt]
+  \textbf{3.2 No time span cut:} unlike \texttt{calibrate\_odometry.py}, all HTC messages are kept (spin 1094
+  instead of 1093). With the time span cut of steps 1--4 $\alpha_C$ is the same, 7.106$^\circ$.\\[3pt]
+  \textbf{3.3 No unwrapping, no interpolation:} the fit uses $R_i$, not the yaw.\\[3pt]
+  \textbf{3.4 Encoders:} $q$ from the total range of the counts over the bag,
+  $q = \frac{r_L\,\mathrm{ptp}(n_L)}{r_R\,\mathrm{ptp}(n_R)}$ with the step 1--2 radii.\\[3pt]
+  Result: 951 pairs $(\mathbf p_{\mathrm{raw},i}, R_i)$ of the circle $\to$ 1902 equations; 1094 of the spin $\to$ 2188.};
+
+\node[row, fit=(bags)(msgs)(pre)] (r1) {};
+
+% =============================================================== row 2: model + assumptions
+\node[box=mod, text width=200mm] (model) at ($(r1.south west)+(0,-14mm)$) {\ttl{4. Model: the ICR marks the robot $y$ axis}
+  \textbf{4.1 Where the ICR is.} With wheel arcs $s_L$, $s_R$ in a constant ratio $q = s_L/s_R$ the robot turns about a fixed
+  point on the wheel axis, at distance $\rho$ to the left of the midpoint. Each wheel runs on a circle about it:
+  \[ \frac{s_L}{s_R} = \frac{\rho - b/2}{\rho + b/2} \quad\Longrightarrow\quad \rho = \frac b2\,\frac{1+q}{1-q} . \]
+  ($q = 0$, left wheel really still: $\rho = b/2$, the ICR is the left wheel. Here $q = 0.136$: $\rho = 0.59$ m, beyond the wheel.)\\[3pt]
+  \textbf{4.2 Tracker about the ICR.} The ICR is still, so the tracker obeys the step 3 model with the ICR in place of
+  the midpoint, with a different lever arm $\mathbf d_C$ (ICR $\to$ tracker, tracker frame):
+  \[ \mathbf p_{\mathrm{raw},i} = \mathbf c + R_i\,\mathbf d_C + \boldsymbol\varepsilon_i \qquad\text{(linear in } \mathbf c, \mathbf d_C\text{, same fit as step 3).} \]
+  \textbf{4.3 From $\mathbf d_C$ to $\alpha$.} Midpoint $\to$ tracker is $\mathbf d$, ICR $\to$ tracker is $\mathbf d_C$, so midpoint $\to$ ICR is
+  $\mathbf v = \mathbf d - \mathbf d_C$ (tracker frame). In the robot frame that vector is $[0,\ \rho]$ (along $y$, to the left); the
+  tracker frame is the robot frame turned by $-\alpha$ ($\theta = \psi + \alpha$), so
+  \[ \mathbf v = R_z(\alpha)\begin{bmatrix}0\\ \rho\end{bmatrix} = \rho\begin{bmatrix}-\sin\alpha\\ \cos\alpha\end{bmatrix}
+  \quad\Longrightarrow\quad \hat\alpha_C = \operatorname{atan2}(-v_x,\ v_y),\qquad \hat\rho = |\mathbf v| . \]
+  \fcolorbox{modD}{white}{\parbox{192mm}{\textbf{Why it is independent of step 4.} Step 4 finds the robot $x$ axis as the \emph{direction of travel}
+  (positions of the straight run). Here the robot $y$ axis is the \emph{direction of the wheel axis} (where the ICR lies, circle
+  bag). For a differential drive without side slip the two are perpendicular, so both give $\alpha$; different bags, different
+  data (straight positions + yaw against circle + spin positions and rotations). Their agreement also checks that assumption.\\[2pt]
+  \textbf{What it needs from other steps}: $\mathbf d$ (step 3). $b$, $r_R$, $r_L$ only for the encoder check of $\rho$; $\alpha_C$ does not use them.}}};
+
+\node[box=ass, text width=200mm] (ass) at ($(model.north east)+(6mm,0)$) {\ttl{5. Assumptions (and how they are checked)}
+  \textbf{5.1 Constant ratio $q$} $\Rightarrow$ the ICR is still. \emph{Check}: $q$ over 2 s windows stays in 0.133--0.139
+  (5--95\%; min 0.129, max 0.141, figure c), i.e.\ $\rho$ within $\pm4$ mm. \ok\\[2pt]
+  \textbf{5.2 ICR on the wheel axis} (no side slip of the slow wheel). \emph{Check}: $\rho$ from the HTC 0.606 m
+  [0.597, 0.615] against 0.592 m from the encoders (0.581 to 0.605 over the CI of $b$). They match only at the top of the
+  CI of $b$ ($b = 0.922$ would be needed): agreement within the uncertainty of step 2, or a little scrub of the slow
+  wheel. $\alpha_C$ uses only the direction of $\mathbf v$, not its length. \ok\\[2pt]
+  \textbf{5.3 Same $\mathbf d$ in both bags}: rigid mounting, same session (step 3: $\mathbf d$ stable within 2 mm turn by turn). \ok\\[2pt]
+  \textbf{5.4 $d_z = 0$, tracker tilt.} In the circle the tilt is 8.9$^\circ$ on average (0.2--22$^\circ$). Fitting $d_z$ in both
+  bags (full $3\times3$ $R$): $\alpha_C$ = 7.058$^\circ$ ($-0.05^\circ$), $\rho$ = 0.6054 m. ($d_z$ itself comes out 0.165 and 0.082 m: not
+  well determined, but harmless.) \ok\\[2pt]
+  \textbf{5.5 Error of $\mathbf d$ propagates}: 2.5 mm of $\mathbf d$ across $\mathbf v$ turns it by 0.24$^\circ$. Included in the CI: the
+  bootstrap resamples the spin too (box 8).\\[2pt]
+  \textbf{5.6 Noise} autocorrelated (residual peaks once per turn) $\Rightarrow$ fit on the whole bag, block bootstrap.
+  \emph{Check}: each of the 2 full turns alone gives 7.26$^\circ$ and 6.95$^\circ$. \ok};
+
+\node[row, fit=(model)(ass)] (r2) {};
+
+% =============================================================== row 3: regression + meaning
+\node[box=reg, text width=200mm] (reg) at ($(r2.south west)+(0,-14mm)$) {\ttl{6. Regressions: the step 3 fit, done on two bags}
+  For each bag, every sample gives two rows ($x$ and $y$):
+  \[
+  \begin{bmatrix} p_{\mathrm{raw},i,x}\\ p_{\mathrm{raw},i,y}\end{bmatrix}
+  =
+  \begin{bmatrix} 1 & 0 & R_{i,00} & R_{i,01}\\ 0 & 1 & R_{i,10} & R_{i,11}\end{bmatrix}
+  \begin{bmatrix} c_x\\ c_y\\ d_{C,x}\\ d_{C,y}\end{bmatrix} + \boldsymbol\varepsilon_i ,
+  \qquad \hat{\mathbf x} = \arg\min\lVert\mathbf y - A\mathbf x\rVert^2 \ (\texttt{lstsq}) .
+  \]
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabular}{@{}lllll@{}}
+  \toprule
+  bag & rows & $\kappa(A)$ & still point & lever arm (tracker frame) \\
+  \midrule
+  spin & 2188 & 1.05 & midpoint $\mathbf p_0 = [-0.814, 0.036]$ & $\hat{\mathbf d} = [0.5285, 0.3960]$ \\
+  circle & 1902 & 1.06 & ICR $\hat{\mathbf c} = [-0.215, -0.021]$ & $\hat{\mathbf d}_C = [0.6034, -0.2051]$ \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  Circle residual: rms 3.96 cm (2D), max 14.2 cm. Both perfectly conditioned: the tracker turns through every direction.\\[3pt]
+  \textbf{Then:} $\mathbf v = \hat{\mathbf d} - \hat{\mathbf d}_C = [-0.0749,\ 0.6011]$ m $\Rightarrow$
+  $\hat\alpha_C = \operatorname{atan2}(0.0749,\ 0.6011) = \mathbf{7.106^\circ}$, \ $\hat\rho = \mathbf{0.6057}$ m.};
+
+\node[box=reg, text width=200mm] (chk) at ($(reg.north east)+(6mm,0)$) {\ttl{7. What it means (figure a, b), and the two estimates side by side}
+  \textbf{(a) Seen from above}: the tracker (grey) and the midpoint (blue, with $\mathbf d$ from step 3) both run on circles about
+  the fitted ICR (black); the midpoint circle has radius $\rho$ = 0.606 m.\\[3pt]
+  \textbf{(b) Seen from the tracker}: each sample rotated back, $\mathbf d - R_i\T(\mathbf p_{\mathrm{raw},i} - \hat{\mathbf c})$, is the ICR as seen from
+  the midpoint: a cloud 0.6 m to the left, turned by $\alpha_C$ from the tracker $y$ axis. That direction is the robot $y$ axis.\\[4pt]
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabular}{@{}p{38mm}p{70mm}p{80mm}@{}}
+  \toprule
+   & step 4 & step 4b \\
+  \midrule
+  bag & straight run & circle (+ spin for $\mathbf d$) \\
+  robot axis found & $x$: direction of travel & $y$: direction of the wheel axis (ICR) \\
+  HTC data & positions (line) and yaw $\psi$ & positions and rotations $R_i$ \\
+  needs & nothing & $\mathbf d$ (step 3) \\
+  $\alpha$ & 6.20$^\circ$ [5.48, 7.22] & 7.11$^\circ$ [6.27, 7.94] \\
+  weak point & yaw drifts $\pm1.5^\circ$ in 35 s (halves 7.4 / 4.6$^\circ$) & only 2.1 turns; side slip of the slow wheel \\
+  \bottomrule
+  \end{tabular}\\[3pt]
+  Difference 0.90$^\circ$ = 1.5 combined standard deviations: \textbf{they agree}.};
+
+\node[row, fit=(reg)(chk)] (r3) {};
+
+% =============================================================== row 3b: bootstrap
+\node[box=sol, text width=406mm] (boot) at ($(r3.south west)+(0,-14mm)$) {\ttl{8. Uncertainty: block bootstrap of both bags (own variant, in \texttt{check\_alpha\_circle.py})}
+  \begin{minipage}[t]{196mm}
+  $\hat\alpha_C$ and $\hat\rho$ are computed \textbf{once} on the real data (box 6). In each of the $B = \hc{1000}$ resamples (seed \hc{0})
+  \textbf{both} bags are rebuilt (the spin too, because $\mathbf d$ enters) and the two fits redone. \textbf{Variant}: the blocks are the
+  $\lfloor n/\hc{20}\rfloor$ \emph{fixed}, non-overlapping blocks of 20 samples (2 s), drawn with repetition; the last $n \bmod 20$ samples
+  are left out. (Steps 1--4 draw blocks with random starts.) The same idea: keep 2 s of correlated noise together.\\[2pt]
+  \textbf{Result}: $\alpha_C$ [6.27$^\circ$, 7.94$^\circ$], sd 0.42$^\circ$; $\rho$ [0.597, 0.615] m, sd 4.7 mm; correlation $-0.32$.
+  \end{minipage}\hspace{8mm}%
+  \begin{minipage}[t]{196mm}
+  \textbf{Block length} (as in step 4, box 8):\\[2pt]
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+  block & 95\% CI of $\alpha_C$ & sd & step 4 sd \\
+  \midrule
+  2 s (used) & [6.27$^\circ$, 7.94$^\circ$] & 0.42$^\circ$ & 0.46$^\circ$ \\
+  5 s & [6.01$^\circ$, 8.04$^\circ$] & 0.52$^\circ$ & 0.64$^\circ$ \\
+  10 s & [5.88$^\circ$, 8.24$^\circ$] & 0.61$^\circ$ & 0.74$^\circ$ \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  With the 10 s values for both steps the combined $\alpha$ would be \textbf{6.74$^\circ$ $\pm$ 0.47$^\circ$} instead of 6.68$^\circ$ $\pm$ 0.30$^\circ$:
+  the value moves by 0.06$^\circ$, only the stated uncertainty grows.
+  \end{minipage}};
+
+\node[row, fit=(boot)] (r3b) {};
+
+% =============================================================== row 4: solution + figure
+\node[box=sol, text width=130mm] (sol) at ($(r3b.south west)+(0,-14mm)$) {\ttl{9. Solution of step 4b and the combined $\alpha$}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+   & estimate & 95\% CI & $\sigma$ \\
+  \midrule
+  $\alpha_C$ & \textbf{7.11$^\circ$} & [6.27, 7.94]$^\circ$ & 0.42$^\circ$ \\
+  $\rho$ (HTC) & 0.606 m & [0.597, 0.615] & 4.7 mm \\
+  $\rho$ (encoders) & 0.592 m & [0.581, 0.605] (CI of $b$) & \\
+  $\alpha_S$ (step 4) & 6.20$^\circ$ & [5.48, 7.22]$^\circ$ & 0.44$^\circ$ \\
+  \midrule
+  $\alpha$ \textbf{combined} & \textbf{6.68$^\circ$ = 0.1166 rad} & $\pm 0.60^\circ$ & 0.30$^\circ$ \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize $\sigma_S$ = half width of the CI / 1.96 = \hc{(7.22 $-$ 5.48)/3.92}, hardcoded in the script; $\sigma_C$ = sd of the bootstrap.}\\[4pt]
+  \textbf{Combination} (inverse-variance weights, the two are independent):
+  \[
+  \alpha = \frac{\alpha_S/\sigma_S^2 + \alpha_C/\sigma_C^2}{1/\sigma_S^2 + 1/\sigma_C^2}
+  = \frac{6.20\cdot5.07 + 7.11\cdot5.72}{5.07 + 5.72} = 6.68^\circ,
+  \quad \sigma = (5.07 + 5.72)^{-1/2} = 0.30^\circ .
+  \]
+  Almost equal weights: the two estimates are equally precise.\\[3pt]
+  \textbf{Sensitivity} (not in the CI): $d_z$ fitted $-0.05^\circ$; time span cut 0.00$^\circ$; single turns 7.26 / 6.95$^\circ$;
+  10 s blocks: combined 6.74$^\circ$.};
+
+\node[anchor=north west, inner sep=0pt] (fig) at ($(sol.north east)+(6mm,0)$)
+  {\includegraphics[width=272mm]{figures/step4b_alpha_circle.png}};
+\node[anchor=north west, align=left, text width=272mm, font=\footnotesize] (figcap) at ($(fig.south west)+(0,-1mm)$)
+  {\textbf{How to read it.}
+  \textbf{(a)} The circle bag from above: tracker (grey), midpoint computed with $\mathbf d$ from step 3 (blue) and the fitted ICR
+  (black). The midpoint runs on a circle of radius $\rho$ about the ICR (thin blue); the hook at the bottom left is the start.
+  \textbf{(b)} The tracker frame, origin at the midpoint (same scale on both axes): the tracker is at $\mathbf d$ (blue); every
+  sample places the ICR in the grey cloud, the black dot is $\mathbf v = \mathbf d - \hat{\mathbf d}_C$. The ICR is turned by $\alpha_C$ = 7.1$^\circ$ from
+  the tracker $y$ axis (dashed): that direction is the robot $y$ axis (green), and robot $x$ is perpendicular to it.
+  \textbf{(c)} Wheel ratio $q$ over 2 s windows: steady around 0.136, so the ICR does not move (right axis: $\rho$ from the encoders).
+  \textbf{(d)} The 1000 bootstrap values of $\alpha_C$ with the 95\% CI, step 4 (orange) and the combined value in use (green).};
+
+\node[row, fit=(sol)(fig)(figcap)] (r4) {};
+
+% =============================================================== row 5: where it is used
+\node[box=use, text width=406mm] (use) at ($(r4.south west)+(0,-14mm)$) {\ttl{10. From step 4b to the values in use: is this really what runs?}
+  Step 4b does not produce a parameter of its own: it enters the combined $\alpha = 0.1166$ rad, which is what all our
+  components use (same table as step 4, box 10).\\[4pt]
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}p{78mm}p{92mm}p{120mm}p{100mm}@{}}
+  \toprule
+  where & values & check & verdict \\
+  \midrule
+  \texttt{check\_alpha\_circle.py} & prints ``alpha = 6.68 +- 0.30 deg = 0.1166 rad'' & $\alpha_S$ = \hc{6.2035} and its CI are hardcoded from the step 4 output (and \hc{$b$, $r_R$, $r_L$}) & \warn\ re-run step 4 first if the bags change \\
+  \texttt{mads.ini} \texttt{[async\_fusion]} & \ini{htc.yaw\_offset = 0.1166} & heading = tracker yaw + yaw\_offset (\texttt{async\_fusion.cpp}, unit test) & \ok\ combined value \\
+  \texttt{mads.ini} \texttt{[rerun\_sink]}, \texttt{[odometry\_to\_path\_filter]} & \ini{htc\_yaw\_offset = 0.1166} & HTC track heading; initial heading of the dead reckoning & \ok \\
+  \texttt{[fuse\_filter]}, the robot's \texttt{Htracker} & no yaw offset & $\theta = \psi$ & \warn\ 6.7$^\circ$ heading bias \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{Why keep both steps.} Each alone has a weak point (box 7); together they halve the variance, and their agreement at
+  1.5$\sigma$ is the best evidence that $\alpha \approx 6.7^\circ$ is real and not an artefact of one manoeuvre.};
+
+% =============================================================== arrows between rows
+\draw[arr] (r1.south) -- node[lab, right=2pt] {951 + 1094 pairs $(\mathbf p_{\mathrm{raw},i},\ R_i)$} (r1.south |- r2.north);
+\draw[arr] (r2.south) -- node[lab, right=2pt] {two linear fits, $\mathbf v = \mathbf d - \mathbf d_C$} (r2.south |- r3.north);
+\draw[arr] (r3.south) -- node[lab, right=2pt] {$\hat\alpha_C$, $\hat\rho$ (once) $+$ the same fits to repeat} (r3.south |- r3b.north);
+\draw[arr] (r3b.south) -- node[lab, right=2pt] {95\% CI, $\sigma_C$} (r3b.south |- r4.north);
+\draw[arr] (r4.south) -- node[lab, right=2pt] {$\alpha$ (combined with step 4) $\to$ \texttt{mads.ini}} (r4.south |- use.north);
+
+\end{tikzpicture}
+\end{document}
