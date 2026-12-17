@@ -109,8 +109,8 @@ $$
 
 | Field | Presence | Meaning |
 | --- | --- | --- |
-| `Htracker` | every message | pose of the **midpoint between the wheels** 📄 (slide 49), in the arena frame (HTC RF at the centre of the room, slide 51), the same frame as `ego_state`. **Use this one** ✅ |
-| `Htracker_raw` | every message | pose of the **actual tracker** 📄 (slide 49): same `R`, translation shifted by a lever arm fixed to the walker (see §5.3) |
+| `Htracker` | every message | pose of the **midpoint between the wheels** 📄 (slide 49), in the arena frame (HTC RF at the centre of the room, slide 51), the same frame as `ego_state`, computed on the robot with a hardcoded lever arm. **That lever arm is wrong** (§5.3): `async_fusion` no longer uses this field |
+| `Htracker_raw` | every message | pose of the **actual tracker** 📄 (slide 49): same `R`, translation shifted by a lever arm fixed to the walker (see §5.3). **`async_fusion` reads this one** and moves it to the wheel midpoint with the calibrated lever arm |
 | `n_lighthouses` | every message | number of base stations seen: 3 or 4 |
 | `LH0` … `LH3` | **7 messages only** out of 682 | poses of the 4 lighthouses, roughly at the corners (±2.5 m, ±2.7 m) ✅. Check with `"LH0" in d` before reading them |
 
@@ -125,9 +125,10 @@ $$
 
 | Quantity | Formula | Notes |
 | --- | --- | --- |
-| planar position | `position[0]`, `position[1]` | from `Htracker` |
+| planar position | `position[0]`, `position[1]` | wheel midpoint: from `Htracker_raw` minus `R · d` with the calibrated `d` (§5.3); `Htracker` is off by up to ~0.2 m |
 | yaw | `atan2(R[1][0], R[0][0])` | heading of the tracker x axis projected on the floor ✅ (used in `rerun_sink.py`). Near ±π in the sample → **unwrap** it before filtering |
-| lever arm | – | already compensated in `Htracker` (wheel midpoint) 📄, so no correction is needed (§5.3) |
+| lever arm | – | compensated in `Htracker` with a wrong value: compute the midpoint from `Htracker_raw` (§5.3) |
+| robot heading | yaw + α | the tracker is mounted α = 6.7° off the driving direction (§5.3) |
 
 ### 5.3 `Htracker` vs `Htracker_raw`
 
@@ -135,7 +136,10 @@ Difference of the two positions, expressed in the tracker frame: `Rᵀ · (p_raw
 
 - The tracker sits about 67 cm forward and 32 cm sideways of the wheel midpoint, consistent with the ~70 cm quote in slide 51
 - `p_raw = p + R · [0.670, 0.317, 0]ᵀ` → a rigid lever arm, not a frame offset
-- To confirm: the vector must stay constant over the whole `test_3.bag` ❓
+- Constant over the whole `test_3.bag`: [0.670, 0.31742] m to 1e-7 m over 682 messages ✅, so it is a value hardcoded on the robot, not a measurement
+
+> [!warning] The hardcoded lever arm is wrong (calibration of December 2026)
+> In a spin on the spot the wheel midpoint must stay still. With `[0.670, 0.317]` the `Htracker` point circles with 16.5 cm RMS radius; with the fitted **d = [0.5285, 0.3960] m** it stays still within 3.4 cm (the HTC noise). The tracker is also mounted **α = 6.68° (0.1166 rad)** off the driving direction: robot heading = tracker yaw + α. Wheel midpoint: `p = p_raw − R · [d_x, d_y, 0]ᵀ`, from `Htracker_raw`. In the robot frame (x forward, y left) d is ≈ [0.571, 0.332] m (checkable with a tape). Details: `Parameters Calibration/calibration_report.pdf`. `async_fusion` uses `htc.lever_arm` and `htc.yaw_offset`; `rerun_sink.py` uses `htc_lever_arm` and `htc_yaw_offset`.
 
 ## 6. `calibrated_imu`: inertial sensor
 
@@ -147,6 +151,7 @@ Difference of the two positions, expressed in the tracker frame: `Rᵀ · (p_raw
 
 > [!warning] Not calibrated
 > Despite the topic name, the IMU data are said to be raw, so the filter should estimate or reject a gyro zero-rate bias. On `test_3.bag` the bias at rest is small: mean gyro ≈ 4e-4 rad/s over the first 1.5 s, while the encoders do not move ✅. The 0.255 rad/s in `calibrated_imu.json` is a sample taken while turning, not a bias.
+> In the bags of 15 December 2026 the bias is instead **−0.0424 rad/s** (stable across the three bags, −0.040 … −0.043) and the scale is **1.030** (ω_m = k·ω + b, calibrated against the HTC, `Parameters Calibration/`). The bias changes between sessions: estimate it in every session, e.g. from a few seconds at standstill.
 
 > [!note] Axis convention
 > Lateral x, forward y and up z make a left-handed triad. Together with the missing `acc_z`, this suggests the axes were remapped by the publisher ❓. Gravity is already removed or absent: both accelerations are ≈ 0 at rest.
@@ -209,7 +214,7 @@ Published by the `async_fusion` MADS filter (repo `../Async_Complementary_Fusion
 
 | Field | Range (test_3) | Unit | Meaning |
 | --- | --- | --- | --- |
-| `htc.x`, `htc.y` | arena | m | last **received** HTC sample: `Htracker.pose.position[0..1]` |
+| `htc.x`, `htc.y` | arena | m | last **received** HTC sample: wheel midpoint from `Htracker_raw` with `htc.lever_arm` (ranges here: replay with the default lever arm = `Htracker`) |
 | `htc.yaw` | −1.05 … 3.48 | rad | its yaw atan2(R₁₀, R₀₀), **unwrapped** |
 | `htc.age` | 0 … 0.39 | s | time since the last **accepted** sample (t_k − t_acc) |
 | `htc.stale` | 18 frames `true` | – | HTC lost (`age` > `htc.timeout`): the correction is held, and the frame carries `warning` |
@@ -220,7 +225,7 @@ Published by the `async_fusion` MADS filter (repo `../Async_Complementary_Fusion
 
 | Physical quantity | `driver` | `ego_state` | `calibrated_imu` | `htc` | `ego_state_1` (ours) |
 | --- | --- | --- | --- | --- | --- |
-| position x, y | – | `ego_state.x`, `.y` | – | `Htracker.pose.position[0..1]` | `pose.x`, `.y` |
+| position x, y | – | `ego_state.x`, `.y` | – | `Htracker_raw.pose.position[0..1]` − R·d (wheel midpoint, §5.3) | `pose.x`, `.y` |
 | heading | – | `ego_state.theta` (not wrapped) | – | `atan2(R[1][0], R[0][0])` | `pose.yaw` (not wrapped) |
 | forward speed | from Δ`encoders` | `ego_state.speed` | ∫ `acc_y` (drifts) | Δposition / Δt | `odom.ds / dt` |
 | yaw rate | from Δticks R−L | `ego_state.angular_speed` | `gyro` | Δyaw / Δt | `attitude.d_delta_EG / dt` |
