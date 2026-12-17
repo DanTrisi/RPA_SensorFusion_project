@@ -1,0 +1,398 @@
+% Calibration board, STEP 1: wheel radii over wheel base (P = r_R/b, Q = r_L/b) from the HTC yaw.
+% One self-contained page: messages, pre-processing, model, assumptions, regression,
+% identifiability, solution, uncertainty, and where the result is actually used.
+% Numbers from scripts/calibrate_odometry.py (estimate(), step 1) on the bags of 15/12/2026.
+% Figure: figures/step1_yaw_fit.png.
+% Build:  pdflatex step1_board.tex
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration, Step 1: wheel radii over wheel base from the HTC yaw};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$) {Goal: estimate $P = r_R/b$ and $Q = r_L/b$, the two numbers that turn encoder ticks into a
+  heading change. Only the \emph{yaw} of the HTC is used: no position, no lever arm, no
+  mounting angle. Step 2 then gives $b$, and $r_R = P\,b$, $r_L = Q\,b$.\\[2pt]
+  Code: \texttt{scripts/calibrate\_odometry.py}, functions \texttt{load()} and \texttt{estimate()} (block
+  ``1.''). \quad \hc{red} = constant fixed in the code \quad \ini{blue} = key in \texttt{mads.ini}};
+
+% =============================================================== in short
+\node[box=gn, text width=406mm, line width=1.6pt] (glance) at ($(sub.south west)+(0,-6mm)$) {\ttl{In short: what step 1 does}
+  \begin{minipage}[t]{392mm}\begin{enumerate}\setlength{\itemsep}{1pt}
+    \item Use \textbf{three bags} (straight, spin, circle). From the HTC take \textbf{only the yaw} $\psi$; from the driver the tick counts $n_R$, $n_L$. No positions, no lever arm.
+    \item Clean and align: drop HTC samples with $<4$ lighthouses, unwrap $\psi$, read $n_R$, $n_L$ at each HTC time. 2461 samples in all.
+    \item Model: the heading changes by $P\,c\,n_R - Q\,c\,n_L$, so $\psi_i = P\,(c\,n_{R,i}) + Q\,(-c\,n_{L,i}) + a_j$: \textbf{linear} in $P$ and $Q$. $a_j$ is the unknown start heading of bag $j$ (one per bag, thrown away).
+    \item \textbf{One least-squares regression} on all 2461 rows, 5 unknowns $(P, Q, a_1, a_2, a_3)$. The straight run alone cannot tell $P$ from $Q$; the spin and the circle can.
+    \item Bootstrap (1000 resamples of 2 s blocks) only for the 95\% intervals; the estimate is the one regression.
+  \end{enumerate}\vspace{2pt}\textbf{Result:} $P = r_R/b = 0.09821$, \ $Q = r_L/b = 0.09870$ \ ($P/Q = 0.995$: the right wheel is 0.5\% smaller).\end{minipage}};
+
+% =============================================================== row 0: notation
+\node[box=prv, text width=406mm] (nota) at ($(glance.south west)+(0,-8mm)$) {\ttl{0. Notation (every symbol on this board)}
+  \footnotesize\renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  n_R,\ n_L & cumulative encoder count of the right / left wheel, $0$ at the first \texttt{driver} message of the bag; $>0$ = wheel rolling forward & tick & from \texttt{encoders.right/left} \\
+  n_{R,i},\ n_{L,i} & the same, interpolated at the time $t_i$ of HTC sample $i$ & tick & \\
+  \delta n_{R,k},\ \delta n_{L,k} & increment between two consecutive \texttt{driver} messages $k-1, k$ & tick & only in the model (box 4) \\
+  \Delta n_R,\ \Delta n_L & increment over the \emph{whole bag}: last minus first & tick & boxes 1 and 7 \\
+  N & encoder ticks per wheel revolution & tick/rev & \hc{4096}, fixed (not estimated) \\
+  c = 2\pi/N & wheel rotation per tick; so $c\,n$ is the wheel \emph{angle} & rad/tick & $1.534\cdot10^{-3}$ \\
+  r_R,\ r_L,\ \bar r & right / left wheel radius, and their mean $(r_R+r_L)/2$ & m & nominal 0.088 \\
+  b & \emph{effective} distance between the two wheel contact points (track width; key \ini{wheel\_base}) & m & nominal 0.88; from step 2 \\
+  P = r_R/b,\ Q = r_L/b & the two unknowns of step 1 (heading change per radian of right / left wheel) & -- (m/m) & nominal 0.1 \\
+  \delta s_{R,k},\ \delta s_{L,k} & distance rolled by each wheel between two \texttt{driver} messages & m & \\
+  \bottomrule
+  \end{tabular}\hspace{6mm}%
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  \theta,\ \theta_{0,j} & robot heading (direction of travel of the wheel midpoint), arena frame; at the start of bag $j$ & rad & CCW $>0$: grows when $r_R n_R$ grows faster \\
+  \psi,\ \psi_i & yaw of the HTC tracker $=\operatorname{atan2}(R_{10},R_{00})$, unwrapped (continuous, not limited to $\pm\pi$); at sample $i$ & rad & arena frame, CCW $>0$ \\
+  \alpha & mounting yaw: angle from the tracker $x$ axis to the robot heading, $\theta=\psi+\alpha$ & rad & not needed here (absorbed in $a_j$) \\
+  R,\ R_{rc} & rotation part of the HTC pose \texttt{H}; element row $r$, column $c$, counted from 0 as in the code & -- & \texttt{Htracker\_raw.pose.H} \\
+  t,\ t_i & time from \texttt{timestamp.\$date}; time of HTC sample $i$ & s & robot clock \\
+  i & global row index, $1\ldots2461$ (all HTC samples of the 3 bags, in order) & -- & \\
+  j,\ j(i) & bag index: 1 = straight, 2 = spin, 3 = circle; $j(i)$ = bag of sample $i$ & -- & \\
+  a_j & intercept of bag $j$, $=\theta_{0,j}-\alpha$ (nuisance parameter: estimated so that the fit is right, value not used; box 4) & rad & \\
+  \varepsilon_i & residual: HTC yaw minus model (HTC noise + model error) & rad & shown in degrees \\
+  \mathbf y,\ A,\ \mathbf x,\ \hat{\mathbf x} & data vector, regressor matrix, unknowns $[P,Q,a_1,a_2,a_3]$, their least-squares estimate & & hat = estimate \\
+  \mathbf 1_1,\ \mathbf 1_2,\ \mathbf 1_3 & indicator columns of $A$: $\mathbf 1_j$ is 1 only on the rows (samples) of bag $j$, 0 on all the others, so row $i$ picks exactly its own intercept $a_{j(i)}$ & -- & $\mathbf 1_1$: rows 1--417 (straight); $\mathbf 1_2$: 418--1510 (spin); $\mathbf 1_3$: 1511--2461 (circle) \\
+  B,\ \rho_{PQ} & number of bootstrap resamples; correlation of $\hat P,\hat Q$ over them & --, -- & $B=1000$ (not $b$!) \\
+  \ell,\ P^*_\ell,\ Q^*_\ell & bootstrap resample index $1\ldots B$; estimate obtained on resample $\ell$ & -- & box 8 \\
+  I_j,\ m_j & number of HTC samples of bag $j$ (417, 1093, 951); bootstrap blocks drawn per bag (21, 55, 48) & -- & box 8 \\
+  \text{sx},\ \text{dx} & speed set points, left (\emph{sinistra}) / right (\emph{destra}) & driver units & from \texttt{FSM/set\_point} \\
+  \bottomrule
+  \end{tabular}};
+
+% =============================================================== row 1: data
+\node[box=htc, text width=128mm] (bags) at ($(nota.south west)+(0,-8mm)$) {\ttl{1. Data: three bags, 15/12/2026, same session}
+  Robot driven by the wheel speed controller (\texttt{FSM/set\_point}, \texttt{mode = "speed"}),
+  constant set points (sx = left, dx = right):\\[4pt]
+  \begin{tabular}{@{}llrrrrr@{}}
+  \toprule
+  role ($j$) & bag & (sx, dx) & dur. & HTC samp. & $\Delta n_L$ & $\Delta n_R$ \\
+  \midrule
+  straight (1) & \texttt{giro\_15\_15}  & (15, 15)    & 41.7 s  & 417  & $+37641$  & $+37660$ \\
+  spin (2) & \texttt{giro\_-15\_15} & ($-15$, 15) & 109.4 s & 1093 & $-116232$ & $+116248$ \\
+  circle (3) & \texttt{giro\_0\_15}   & (0, 15)     & 95.1 s  & 951  & $+13670$  & $+101089$ \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  HTC yaw change over the bag, $\Delta\psi$: straight $+0.002$ rad, spin $+35.20$ rad (5.6 turns),
+  circle $+13.20$ rad.\\
+  In the circle the ``still'' left wheel moves 13.5\% of the right one.};
+
+\node[box=enc, text width=118mm] (msgs) at ($(bags.north east)+(6mm,0)$) {\ttl{2. Messages and fields used}
+  \textbf{\texttt{driver}} ($\sim$124 Hz): \texttt{encoders.left} $= n_L$, \texttt{encoders.right} $= n_R$,
+  cumulative ticks; \hc{$N = 4096$} ticks per wheel revolution.\\[3pt]
+  \textbf{\texttt{htc}} (10 Hz): \texttt{Htracker\_raw.pose.H} ($4\times4$, tracker in the arena frame)
+  $\to$ only the rotation $R$;\\
+  \texttt{n\_lighthouses} (quality filter).\\[3pt]
+  \textbf{time}: \texttt{timestamp.\$date} written on the robot (one clock for all topics, 1 ms).\\[3pt]
+  \textit{Not used in step 1}: \texttt{Htracker} (robot's wrong lever arm), the HTC position,
+  \texttt{calibrated\_imu} (used only in step 5, gyro).};
+
+\node[box=prv, text width=150mm] (pre) at ($(msgs.north east)+(6mm,0)$) {\ttl{3. Pre-processing (\texttt{load()})}
+  \textbf{3.1 Encoders:} rebuild $n_L(t), n_R(t)$ from the differences of consecutive messages,
+  starting at $0$ at the first \texttt{driver}; an increment $|\delta n| > \hc{1024}$ between two messages is a
+  reset and is set to $0$ (none occurs in these bags).\\[3pt]
+  \textbf{3.2 HTC quality:} drop samples with \texttt{n\_lighthouses} $< \hc{4}$ (5 samples at the
+  end of the straight run, yaw jump 0.2 rad).\\[3pt]
+  \textbf{3.3 HTC yaw:} $\psi = \operatorname{atan2}(R_{10}, R_{00})$, then
+  \texttt{np.unwrap} in time (continuous, 35 rad in the spin).\\[3pt]
+  \textbf{3.4 Common time base:} everything at the HTC times $t_i$:
+  $n_{R,i} = n_R(t_i)$, $n_{L,i} = n_L(t_i)$ by linear interpolation (error $<$ 1 tick);
+  only $t_i$ inside the driver (and gyro) time span are kept.\\[3pt]
+  Result: \textbf{2461} triples $(\psi_i,\ n_{R,i},\ n_{L,i})$, 417 + 1093 + 951.};
+
+\node[row, fit=(bags)(msgs)(pre)] (r1) {};
+
+% =============================================================== row 2: model + assumptions
+\node[box=mod, text width=200mm] (model) at ($(r1.south west)+(0,-14mm)$) {\ttl{4. Model: why the heading is linear in the ticks}
+  Differential drive, the same encoder model as \texttt{async\_fusion} (its encoder update), between two
+  \texttt{driver} messages $k-1, k$:
+  \[
+  \delta s_{R,k} = c\,r_R\,\delta n_{R,k},\qquad \delta s_{L,k} = c\,r_L\,\delta n_{L,k},\qquad
+  \theta_k - \theta_{k-1} = \frac{\delta s_{R,k} - \delta s_{L,k}}{b}
+  = \frac{r_R}{b}\,c\,\delta n_{R,k} - \frac{r_L}{b}\,c\,\delta n_{L,k} .
+  \]
+  Summing over all messages from the start of bag $j$ ($n = 0$ there) the sum telescopes, \emph{for any
+  path}, since $\sum_k \delta n_{R,k} = n_R(t)$:
+  \[
+  \theta(t) = \theta_{0,j} + P\,c\,n_R(t) - Q\,c\,n_L(t), \qquad P = \frac{r_R}{b},\quad Q = \frac{r_L}{b}.
+  \]
+  HTC: the tracker yaw differs from the robot heading by the constant mounting yaw $\alpha$:
+  $\ \theta = \psi + \alpha$, so
+  \[
+  \psi(t) = P\,c\,n_R(t) - Q\,c\,n_L(t) + (\theta_{0,j} - \alpha).
+  \]
+  So the yaw is \textbf{linear} in the unknowns: no integration, no trigonometry, and $\alpha$, $\theta_{0,j}$
+  merge into one unknown constant per bag, $a_j = \theta_{0,j} - \alpha$.\\[4pt]
+  \fcolorbox{modD}{white}{\parbox{192mm}{\textbf{What $a_1, a_2, a_3$ are: one intercept per bag} (1 = straight, 2 = spin, 3 = circle)\\[2pt]
+  \textbf{Meaning.} $a_j = \theta_{0,j} - \alpha$ is the yaw the HTC measured at the start of bag $j$, when
+  the ticks were still 0. It holds two things: $\theta_{0,j}$, the direction the robot faced at the start
+  of that bag (different in every bag), and $\alpha$, the mounting yaw of the tracker (the same in all).\\[2pt]
+  \textbf{Why they are needed.} Without them the fitted line would be forced to 0 at the start of every
+  bag, while the true start yaw was about 2.16, 1.02 and 1.43 rad: to get close to the data the fit
+  would bend the slopes $P$ and $Q$. With a free intercept per bag each recording starts from its own
+  value, and $P$, $Q$ measure only how much the yaw \emph{changes}, which is what we want.\\[2pt]
+  \textbf{Why they are then thrown away.} They are \emph{nuisance parameters}: needed for a correct fit,
+  but their value goes into no file. They do not even give $\alpha$: in every $a_j$, $\theta_{0,j}$ and
+  $\alpha$ are summed and cannot be separated, so $\alpha$ is estimated separately (steps 4 and 4b).
+  Useful side effect: since $\alpha$ ends up in the intercepts, step 1 does not need to know how the
+  tracker is mounted.}}\\[4pt]
+  Only $r/N$ is identifiable: $N$ is fixed at 4096 and all errors go into $r$.
+  $b$ cannot be separated from $r$ with yaw alone (only ratios appear) $\Rightarrow$ step 2.};
+
+\node[box=ass, text width=200mm] (ass) at ($(model.north east)+(6mm,0)$) {\ttl{5. Assumptions (and how they are checked)}
+  \textbf{5.1 Rigid planar motion}, tracker rigidly fixed: $\alpha$ constant $\Rightarrow$ absorbed in $a_j$.\\[2pt]
+  \textbf{5.2 Rolling without slipping} in the steady parts. A slip at the start (wheels starting
+  at different instants, visible at 6--10 s in the straight run) only moves $a_j$, not the
+  slope. Wheel scrubbing in the spin is absorbed in an \emph{effective} $b$, which is what the
+  filter needs.\\[2pt]
+  \textbf{5.3 Constant parameters} in the three bags (same session, 12:27--12:36).\\[2pt]
+  \textbf{5.4 HTC yaw unbiased, no drift, no scale error}, but noisy and autocorrelated (residual
+  sd 2.3--3.6$^\circ$, wandering over seconds) $\Rightarrow$ used only through a regression over
+  all samples, never one sample; uncertainty by block bootstrap.\\[2pt]
+  \textbf{5.5 One clock} for \texttt{driver} and \texttt{htc} (both stamped on the robot), no latency.\\[2pt]
+  \textbf{5.6 Unknown start}: every bag has its own $\theta_{0,j}$ $\Rightarrow$ one intercept $a_j$ per bag.\\[2pt]
+  \textbf{5.7 $N = 4096$ exact.} Check of the whole model: residuals are zero mean with no trend
+  in the spin and circle (figure).};
+
+\node[row, fit=(model)(ass)] (r2) {};
+
+% =============================================================== row 3: regression + identifiability
+\node[box=reg, text width=200mm] (reg) at ($(r2.south west)+(0,-14mm)$) {\ttl{6. Regression: ordinary least squares, all bags pooled}
+  For every HTC sample $i = 1\ldots2461$, belonging to bag $j(i)$:
+  \[
+  \psi_i = P\,(c\,n_{R,i}) + Q\,(-c\,n_{L,i}) + a_{j(i)} + \varepsilon_i ,\qquad j \in \{1 = \text{straight},\ 2 = \text{spin},\ 3 = \text{circle}\}
+  \]
+  In matrix form, $\mathbf y = A\,\mathbf x + \boldsymbol\varepsilon$, 2461 rows, 5 unknowns:
+  \[
+  \underbrace{\begin{bmatrix}\psi_1\\ \vdots\\ \psi_{2461}\end{bmatrix}}_{\mathbf y}
+  =
+  \underbrace{\begin{bmatrix}
+  c\,n_{R,i} & -c\,n_{L,i} & \mathbf 1_{1} & \mathbf 1_{2} & \mathbf 1_{3}
+  \end{bmatrix}}_{A\ (2461\times 5)}
+  \underbrace{\begin{bmatrix}P\\ Q\\ a_1\\ a_2\\ a_3\end{bmatrix}}_{\mathbf x}
+  + \boldsymbol\varepsilon ,
+  \qquad
+  \hat{\mathbf x} = \arg\min_{\mathbf x}\ \lVert \mathbf y - A\mathbf x\rVert^2 = (A\T A)^{-1}A\T\mathbf y
+  \]
+  (row $i$ of $A$ shown. The rows are the bags one after the other: 1--417 straight, 418--1510 spin,
+  1511--2461 circle. $\mathbf 1_j$ is 1 only on the rows of bag $j$ and 0 elsewhere, so e.g.\ a spin row is
+  $[\,c\,n_{R,i},\ -c\,n_{L,i},\ 0,\ 1,\ 0\,]$ and its model is $P\,c\,n_{R,i} - Q\,c\,n_{L,i} + a_2$.) Every sample has the same weight; solved
+  with \texttt{numpy.linalg.lstsq}. \textbf{Conditioning:} $\kappa(A) = \sigma_{\max}/\sigma_{\min} = 361$ as is, but this mostly reflects the
+  different units of the columns ($c\,n$ up to 178 rad, $\mathbf 1_j$ is 0/1). With the columns normalised
+  $\kappa = 5.9$, and for the $(P, Q)$ part alone, after the intercepts are removed, $\kappa = 2.1$:
+  well posed. The straight run alone gives $\kappa = 434$ (its two columns have correlation $-0.99999$):
+  alone it cannot separate $P$ and $Q$ (box 7).};
+
+\node[box=reg, text width=200mm] (ident) at ($(reg.north east)+(6mm,0)$) {\ttl{7. Identifiability: why $P$ and $Q$ come out separately}
+  Rewrite the regressor with sum and difference of the wheels (holds at every sample, so also for the whole-bag totals $\Delta n$):
+  \[
+  P\,c\,n_R - Q\,c\,n_L
+  = \underbrace{\tfrac{P+Q}{2}}_{\text{turning gain}}\,c\,(n_R - n_L)
+  + \underbrace{\tfrac{P-Q}{2}}_{\text{radius mismatch}}\,c\,(n_R + n_L)
+  \]
+  \begin{tabular}{@{}lrrl@{}}
+  \toprule
+  bag & $c(\Delta n_R - \Delta n_L)$ & $c(\Delta n_R + \Delta n_L)$ & it measures \\
+  \midrule
+  straight & 0.03 rad   & 115.5 rad & $P - Q$ (HTC yaw $\approx$ const) \\
+  spin     & 356.6 rad  & 0.02 rad  & $P + Q$ \\
+  circle   & 134.1 rad  & 176.0 rad & both (cross-check) \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  One bag alone cannot separate $P$ and $Q$ well; together the two directions are covered.
+  Check: the ratio $P/Q$ is the same from independent pairs of bags:\\
+  straight + spin: $0.9946$, \quad spin + circle: $0.9951$, \quad all three: $0.9950$.};
+
+\node[row, fit=(reg)(ident)] (r3) {};
+
+% =============================================================== row 3b: bootstrap
+\node[box=sol, text width=406mm] (boot) at ($(r3.south west)+(0,-14mm)$) {\ttl{8. Uncertainty: moving-block bootstrap (how sure are we of $\hat P$, $\hat Q$?)}
+  \begin{minipage}[t]{128mm}
+  \textbf{What it is for.} The regression of box 6 is done \textbf{once}, on the real data: it gives the
+  estimate $\hat P, \hat Q$, and that is the value used. The bootstrap \textbf{does not change it}: it only
+  measures how much it would change if the experiment were repeated.\\[3pt]
+  \textbf{Idea.} We have one recording and cannot repeat it 1000 times. So we build 1000
+  \emph{fake recordings} by drawing, with repetition, pieces of the real one, and redo the
+  \emph{same} regression on each. The spread of the 1000 results is the uncertainty.\\[3pt]
+  \textbf{Why blocks.} The residuals are autocorrelated: the HTC yaw error drifts slowly, staying above
+  or below zero for seconds (orange curves, box 9). Neighbouring samples are wrong in the same way, so
+  the 2461 samples are far fewer \emph{independent} pieces of information. Drawing single samples would
+  break this correlation and give intervals that are too narrow (false precision). Drawing
+  \textbf{blocks of \hc{20} consecutive samples} (2 s at 10 Hz) keeps the slow error inside every block.
+  ``Moving'': a block may start at any sample, so blocks can overlap.
+  \end{minipage}\hspace{7mm}%
+  \begin{minipage}[t]{136mm}
+  \textbf{Algorithm} (\texttt{block\_resample()}, repeated $B = \hc{1000}$ times, $\ell = 1\ldots B$):\\[2pt]
+  For \textbf{each bag $j$ separately} ($I_j$ = 417, 1093, 951 samples; bags never mixed):
+  \begin{enumerate}\itemsep1pt
+  \item number of blocks $m_j = \lceil I_j/20\rceil$ = 21, 55, 48;
+  \item draw $m_j$ random starts $s$, uniform in $\{0, \ldots, I_j - 21\}$, with repetition;
+  \item every start gives \emph{all} 20 samples $s, s{+}1, \ldots, s{+}19$; concatenate them and cut to
+    $I_j$ samples, so each fake bag has its original length;
+  \item sort the indices in time (irrelevant for least squares: the row order does not matter).
+  \end{enumerate}
+  Then build $\mathbf y^*$, $A^*$ from the drawn rows and solve the \textbf{same} least squares
+  $\Rightarrow (P^*_\ell, Q^*_\ell)$. (In the script one resample redoes steps 1--5 together; for step 1 only
+  $P^*, Q^*$ matter.)\\[3pt]
+  \textbf{Example}, straight run: starts 130, 12, 377, 130, \ldots{} $\to$ rows 130--149, 12--31, 377--396
+  and 130--149 \emph{again}: that stretch counts twice, others are never drawn. This is what makes
+  each fake recording, and so its estimate, slightly different.
+  \end{minipage}\hspace{7mm}%
+  \begin{minipage}[t]{128mm}
+  \textbf{Output.}
+  \begin{itemize}\itemsep1pt
+  \item 1000 pairs $(P^*_\ell, Q^*_\ell)$: the blue cloud in the figure (box 9, right).
+  \item \textbf{95\% CI}: sort the 1000 values and take the 2.5 and 97.5 percentiles (about the 25th and
+    the 975th): 95\% of the fake estimates fall inside. $P$: [0.097924, 0.098427],
+    $Q$: [0.098444, 0.098988], $P/Q$: [0.98936, 0.99967] (ratio taken resample by resample).
+  \item $\rho_{PQ} = -0.79$: correlation of the 1000 pairs. A fake recording that gives a larger $P$
+    tends to give a smaller $Q$, hence the tilted cloud.
+  \item Seed \hc{0}: the same blocks at every run, so the intervals are reproducible.
+  \end{itemize}
+  \textbf{Limits.} It measures only the \emph{random} error, not systematic ones ($N \ne 4096$, an HTC yaw
+  bias). The block length is a choice: the once-per-turn residual oscillation ($\approx$ 20 s) is longer
+  than a block, so the intervals may still be somewhat optimistic. The last sample of each bag is never
+  drawn and the edges are drawn a bit less often (a known edge effect, negligible here).
+  \end{minipage}};
+
+\node[row, fit=(boot)] (r3b) {};
+
+% =============================================================== row 4: solution + figure
+\node[box=sol, text width=130mm] (sol) at ($(boot.south west)+(0,-14mm)$) {\ttl{9. Solution of step 1}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+   & estimate & 95\% CI & rel.\ sd \\
+  \midrule
+  $P = r_R/b$ & \textbf{0.098210} & [0.097924, 0.098427] & 0.13\% \\
+  $Q = r_L/b$ & \textbf{0.098704} & [0.098444, 0.098988] & 0.14\% \\
+  $(P+Q)/2 = \bar r/b$, turning gain & \textbf{0.098457} & [0.098364, 0.098535] & \textbf{0.045\%} \\
+  $P-Q = (r_R-r_L)/b$, mismatch & $\mathbf{-0.000494}$ & [$-0.001052$, $-0.000032$] & \textbf{52\%} \\
+  $P/Q = r_R/r_L$ & \textbf{0.99499} & [0.98936, 0.99967] & \\
+  $a_1, a_2, a_3$ ($=\theta_{0,j}-\alpha$) & \multicolumn{2}{l}{2.164, 1.019, 1.428 rad \quad nuisance: not used} & \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  {\footnotesize rel.\ sd = standard deviation of the 1000 bootstrap estimates / $|$estimate$|$.}\\[2pt]
+  Residual sd: straight 2.35$^\circ$, spin 2.55$^\circ$, circle 3.65$^\circ$ (all 2.99$^\circ$).
+  \textbf{Reading the correlation $\rho_{PQ} = -0.79$ (tilted cloud).} The data fix the \emph{sum} well and the
+  \emph{difference} poorly. $(P+Q)/2$ comes mainly from the spin: 356 rad of wheel rotation, 35 rad of yaw,
+  a huge signal. $P-Q$ comes from a tiny effect (about 0.03 rad over 5 m in the straight run) buried in a
+  $\pm5^\circ$ HTC error. In every fake recording the sum comes out almost the same while the difference
+  moves, so when $P$ goes up $Q$ must go down: the cloud is stretched along the lines $P+Q$ = const.
+  In absolute terms $P-Q$ is 2.9 times less certain than $P+Q$ ($\sqrt{(1+0.79)/(1-0.79)} \approx 2.9$);
+  relative to its own size, 52\% against 0.045\%.\\[2pt]
+  \textbf{Consequences.} The turning gain, which \texttt{async\_fusion} and \texttt{fuse\_filter} use (one mean
+  radius), is very reliable. The mismatch is the weak part: $r_R < r_L$ in 98.4\% of the resamples, so it is
+  likely but its size is known only to about a factor 2. The CIs of $P$ and $Q$ must not be combined as
+  if independent: $P$ and $Q$ both at the top of their CIs would give a sum the data exclude.\\[3pt]
+  Before (nominal, \texttt{mads.ini} until 12/2026): $r = 0.088$, $b = 0.88$ $\Rightarrow P = Q = 0.1$, i.e. the heading was overestimated by
+  \textbf{1.6\%} ($5.6^\circ$ every turn).\\[3pt]
+  Estimates: the single regression of box 6. 95\% CI and $\rho_{PQ}$: the bootstrap of box 8.};
+
+\node[anchor=north west, inner sep=0pt] (fig) at ($(sol.north east)+(6mm,0)$)
+  {\includegraphics[width=272mm]{figures/step1_yaw_fit.png}};
+\node[anchor=north west, align=left, text width=272mm, font=\footnotesize] (figcap) at ($(fig.south west)+(0,-1mm)$)
+  {\textbf{How to read it.} \textbf{Grey dots}: yaw measured by the HTC, $\psi_i$ (the external reference).
+  \textbf{Blue line}: the yaw rebuilt \emph{from the encoders only}, with the parameters just estimated:
+  at every HTC time $t_i$, $\ \hat P\,c\,n_R(t_i) - \hat Q\,c\,n_L(t_i) + \hat a_j$, i.e.\ ``if $P$ and $Q$ are
+  these, the encoders say the robot turned like this''. The regression chose $P, Q, a_j$ so that the blue
+  line passes as close as possible to the grey dots in all three bags together.
+  \textbf{Bottom (orange)}: residual $\varepsilon_i$ = grey $-$ blue. \textbf{Right}: estimate and bootstrap cloud, far
+  from the old values.\\[2pt]
+  \textbf{Spin, circle}: the yaw grows by 35 and 13 rad, so blue and grey overlap; the few-degree
+  differences show only in the residuals, which peak once per turn (period $\approx$ 20 s): a
+  heading-dependent HTC yaw error (tracker tilted by 5--15$^\circ$) that averages out over whole turns.
+  \textbf{Straight}: the axis spans only 0.25 rad (strong zoom). The blue line is almost flat (equal wheels);
+  the ``S'' at 6--10 s is the two wheels starting at slightly different instants (for a moment one has
+  more ticks, and the encoders see a small turn); the slow drop of about 0.026 rad is $r_R < r_L$ (same
+  ticks, the right wheel rolls less, so a slight right turn). The grey dots wander $\pm 5^\circ$ around it:
+  slow HTC error, not robot motion. That bag weighs little on $P+Q$.};
+
+\node[row, fit=(sol)(fig)(figcap)] (r4) {};
+
+% =============================================================== row 5: from P,Q to the used values
+\node[box=use, text width=406mm] (use) at ($(r4.south west)+(0,-14mm)$) {\ttl{10. From step 1 to the values in use: is this really what runs?}
+  Step 1 alone does \textbf{not} give a value that is written anywhere: it gives the ratios $P$, $Q$.
+  Step 2 (distance along the straight run) gives the wheel base $b = 0.8999$ m, then
+  $r_R = P\,b = 0.098210 \times 0.8999 = \mathbf{0.08838}$ m and $r_L = Q\,b = 0.098704 \times 0.8999 = \mathbf{0.08882}$ m.\\[4pt]
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}p{78mm}p{92mm}p{110mm}p{110mm}@{}}
+  \toprule
+  where & values & what it implies for the heading gain & verdict \\
+  \midrule
+  \texttt{mads.ini} \texttt{[async\_fusion]} (our plugin) &
+  \ini{wheel\_radius = 0.0886}, \ini{wheel\_base = 0.8999} &
+  one radius only: $\bar r/b = 0.0886/0.8999 = 0.098455$ vs $(P+Q)/2 = 0.098457$ (diff.\ $1.5\cdot10^{-5}$) &
+  \ok\ turning gain exactly as step 1. \warn\ the mismatch $P{-}Q$ is lost: the plugin has
+  no per-wheel radius, so in a straight line it misses a drift of
+  $\tfrac{P-Q}{2}\,c\,(n_R + n_L) \approx -0.029$ rad over 5 m (1.6$^\circ$); the HTC corrects it. \\
+  \texttt{mads.ini} \texttt{[odometry\_to\_path\_filter]} (dead reckoning) &
+  \ini{wheel\_radius\_right = 0.08838}, \ini{wheel\_radius\_left = 0.08882}, \ini{wheel\_distance = 0.8999} &
+  $P$ and $Q$ reproduced exactly &
+  \ok\ full step 1 result used \\
+  \texttt{mads.ini} \texttt{[fuse\_filter]} (colleague's plugin) &
+  \ini{wheel\_radius = 0.0886}, \ini{wheel\_base = 0.8999} &
+  same as \texttt{async\_fusion} &
+  \ok\ turning gain, \warn\ no mismatch (one radius) \\
+  \texttt{Robot Parameters Calibration/calibration\_output.txt}, report table 1 &
+  $r_R = 0.08838$, $r_L = 0.08882$, $b = 0.89987$ &
+  recomputed for this board with the same code and bags: identical &
+  \ok\ \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{Effect seen in the data} (dead reckoning with encoders only, RMS error vs the corrected
+  HTC over the whole bag, new vs old parameters): giro\_0\_15 5.2 vs 12.9 cm, giro\_-15\_15 5.6 vs
+  17.6 cm, rotazione\_100 8.2 vs 19.2 cm, test\_3 12.1 vs 24.1 cm. These include step 2 ($b$)
+  and the lever arm of the starting pose, not step 1 alone.};
+
+% =============================================================== arrows between rows
+\draw[arr] (r1.south) -- node[lab, right=2pt] {$(\psi_i,\ n_{R,i},\ n_{L,i})$, 2461 samples, bag label $j$} (r1.south |- r2.north);
+\draw[arr] (r2.south) -- node[lab, right=2pt] {linear model $\psi = P\,c\,n_R - Q\,c\,n_L + a_j$} (r2.south |- r3.north);
+\draw[arr] (r3.south) -- node[lab, right=2pt] {$\hat P,\ \hat Q$ (estimate, once) $+$ the same regression to repeat} (r3.south |- r3b.north);
+\draw[arr] (r3b.south) -- node[lab, right=2pt] {95\% CI, $\rho_{PQ}$} (r3b.south |- r4.north);
+\draw[arr] (r4.south) -- node[lab, right=2pt] {$P,\ Q$ $\ \to\ $ step 2 gives $b$} (r4.south |- use.north);
+
+\end{tikzpicture}
+\end{document}

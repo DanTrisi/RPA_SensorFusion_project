@@ -1,0 +1,354 @@
+% Calibration board, step 5: gyro scale k and bias beta against the HTC yaw (all three bags).
+% Numbers recomputed with scripts/calibrate_odometry.py on the 15/12/2026 bags, seed 0, B = 1000.
+\documentclass[border=10pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{graphicx}
+\usepackage{array,booktabs,multirow}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{prvF}{HTML}{EEEEEE}\definecolor{prvD}{HTML}{555555}
+\definecolor{modF}{HTML}{EDE3F6}\definecolor{modD}{HTML}{8E5BB5}
+\definecolor{assF}{HTML}{FDE2DD}\definecolor{assD}{HTML}{D9534F}
+\definecolor{regF}{HTML}{DDEBFA}\definecolor{regD}{HTML}{2F6DB5}
+\definecolor{solF}{HTML}{D9D2E9}\definecolor{solD}{HTML}{5B4A8A}
+\definecolor{useF}{HTML}{DCEFF7}\definecolor{useD}{HTML}{2C8EB5}
+\definecolor{gnF}{HTML}{FFE9D6}\definecolor{gnD}{HTML}{E06C00}
+\definecolor{okC}{HTML}{2E7D32}\definecolor{warnC}{HTML}{B26A00}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+
+\tikzset{
+  >={Stealth[length=2.8mm]},
+  every node/.style={font=\small},
+  box/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=left,
+              inner sep=6pt, anchor=north west},
+  arr/.style={->, very thick, draw=prvD},
+  lab/.style={font=\footnotesize\itshape, fill=white, inner sep=2pt, align=center},
+  row/.style={inner sep=0pt},
+}
+\newcommand{\ttl}[1]{{\large\bfseries #1}\\[4pt]}
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+\newcommand{\ok}{\textcolor{okC}{\textbf{\checkmark}}}
+\newcommand{\warn}{\textcolor{warnC}{\textbf{!}}}
+\newcommand{\T}{^{\mathsf T}}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =============================================================== title
+\node[anchor=north west, font=\huge\bfseries] (title) at (0,0)
+  {Calibration, Step 5: gyro scale and bias from the HTC yaw};
+\node[anchor=north west, align=left, text width=420mm] (sub) at ($(title.south west)+(0,-2mm)$)
+  {Goal: the gyro reads $\omega_m = k\,\omega + \beta$ instead of the true yaw rate $\omega$; estimate the scale $k$ and the bias $\beta$, so that the
+  filter can use $\omega = (\omega_m - \beta)/k$. The reference is the HTC yaw, which is noisy but does not drift. This step needs nothing
+  from steps 1--4 ($\alpha$ cancels, box 4). The topic is called \texttt{calibrated\_imu}, but the data are raw.\\[2pt]
+  Code: \texttt{scripts/calibrate\_odometry.py}, functions \texttt{load()}, \texttt{estimate()} (block ``5.'') and \texttt{gyro\_bias\_per\_bag()}.
+  \quad \hc{red} = constant fixed in the code \quad \ini{blue} = key in \texttt{mads.ini}};
+
+% =============================================================== in short
+\node[box=gn, text width=406mm, line width=1.6pt] (glance) at ($(sub.south west)+(0,-6mm)$) {\ttl{In short: what step 5 does}
+  \begin{minipage}[t]{392mm}\begin{enumerate}\setlength{\itemsep}{1pt}
+    \item Use \textbf{all three bags}: the gyro rate of \texttt{calibrated\_imu} (raw despite the name), integrated in time to $G(t)$ and read at the HTC times; the HTC yaw $\psi$ is the reference.
+    \item Model $\omega_m = k\,\omega + \beta$, integrated: $G_i = k\,\psi_i + \beta\,(t_i - t_{0,j}) + g_j$, \textbf{linear} in $k$, $\beta$ and one intercept $g_j$ per bag (thrown away).
+    \item \textbf{One least-squares regression} on all 2461 rows. $k$ and $\beta$ separate only because the bags turn at different rates (0, 0.14, 0.32 rad/s).
+    \item Check: $\beta$ fitted on each bag alone with $k$ fixed: $-0.0396$, $-0.0422$, $-0.0428$ rad/s.
+    \item Bootstrap (1000 resamples of 2 s blocks) for the 95\% intervals.
+    \item \textbf{Bias directly}: mean of $\omega_m$ while the robot is still (encoders not moving, HTC yaw steady); \textbf{scale} with that bias fixed, on every bag that turns (box 10).
+  \end{enumerate}\vspace{2pt}\textbf{Result:} in the \texttt{giro\_*} session $k = 1.0297$ $[1.0257,\ 1.0335]$, $\beta = -0.0424$ rad/s $[-0.0435,\ -0.0411]$. In all the other bags $\beta$ is between $-0.0023$ and $+0.0006$ rad/s, with changing sign, and $k \approx 1$: a fixed value cannot compensate it, so \texttt{mads.ini} uses the nominal \textbf{$\beta = 0$, $k = 1$}.\end{minipage}};
+
+% =============================================================== row 0: notation
+\node[box=prv, text width=406mm] (nota) at ($(glance.south west)+(0,-8mm)$) {\ttl{0. Notation (every symbol on this board)}
+  \footnotesize\renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  \omega & true yaw rate of the robot (counter-clockwise positive, seen from above) & rad/s & \\
+  \omega_m & gyro reading, field \texttt{gyro} of \texttt{calibrated\_imu} & rad/s & 20 Hz \\
+  k & gyro \textbf{scale}: $\omega_m = k\,\omega + \beta$ & -- & \textbf{unknown}, nominal 1 \\
+  \beta & gyro \textbf{bias} (zero-rate offset) & rad/s & \textbf{unknown}, nominal 0 \\
+  G(t) & integral of $\omega_m$ from the first gyro message of the bag (trapezoid rule) & rad & \\
+  G_i,\ \psi_i,\ t_i & $G$ and HTC yaw (unwrapped) at the HTC sample $i$, and its time & rad, s & \\
+  t_{0,j} & time of the first HTC sample of bag $j$ & s & \\
+  g_j & intercept of bag $j$: $G(t_{0,j}) - k\,\psi_{0,j}$ (start values) & rad & nuisance \\
+  \bottomrule
+  \end{tabular}\hspace{6mm}%
+  \begin{tabular}[t]{@{}>{$}l<{$}>{\raggedright\arraybackslash}p{88mm}l>{\raggedright\arraybackslash}p{54mm}@{}}
+  \toprule
+  \text{symbol} & meaning & unit & value / note \\
+  \midrule
+  j & bag index: 1 straight, 2 spin, 3 circle & -- & \\
+  \theta,\ \alpha & robot heading $\theta = \psi + \alpha$; mounting yaw (step 4) & rad & cancels here \\
+  \Delta G,\ \Delta\psi,\ T & change of $G$ and $\psi$ over a whole bag, and its duration & rad, s & box 1, box 7 \\
+  \mathbf 1_j & indicator column: 1 on the rows of bag $j$, 0 elsewhere (as in step 1) & -- & \\
+  \varepsilon_i & residual & rad & shown in degrees \\
+  \kappa(A) & condition number of the regressor matrix & -- & box 6 \\
+  B,\ \ell,\ k^*_\ell,\ \beta^*_\ell & number of bootstrap resamples; resample index; estimates on resample $\ell$ & -- & $B = 1000$, box 8 \\
+  \bottomrule
+  \end{tabular}};
+
+% =============================================================== row 1: data
+\node[box=htc, text width=128mm] (bags) at ($(nota.south west)+(0,-8mm)$) {\ttl{1. Data: the three bags of 15/12/2026}
+  The same bags as step 1, all with the same session of the gyro (12:33--12:41).\\[4pt]
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lrrr@{}}
+  \toprule
+   & straight & spin & circle \\
+  \midrule
+  duration $T$ [s] & 41.7 & 109.4 & 95.1 \\
+  HTC samples & 417 & 1093 & 951 \\
+  gyro messages & 845 & 2186 & 1900 \\
+  mean HTC yaw rate [rad/s] & 0.000 & 0.322 & 0.139 \\
+  $\Delta\psi$ (HTC) [rad] & 0.002 & 35.20 & 13.20 \\
+  $\Delta G$ (raw gyro) [rad] & $-1.69$ & 31.50 & 9.47 \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  Already visible: the raw gyro sees $-1.69$ rad in a straight line and 3.7 rad too little in the spin.\\[2pt]
+  Why three bags: three \textbf{different turning rates} (box 7).};
+
+\node[box=enc, text width=118mm] (msgs) at ($(bags.north east)+(6mm,0)$) {\ttl{2. Messages and fields used}
+  \textbf{\texttt{calibrated\_imu}} (20 Hz: median period 0.050 s, largest gap 0.058 s):
+  \begin{itemize}\itemsep0pt
+  \item \texttt{gyro}: $\omega_m$, yaw rate in rad/s, counter-clockwise positive (same sign as the HTC yaw);
+  \item \texttt{timestamp.\$date}: time of the sample.
+  \end{itemize}
+  \textbf{\texttt{htc}}: \texttt{Htracker\_raw.pose.H} $\to \psi = \operatorname{atan2}(\texttt{H[1,0]}, \texttt{H[0,0]})$; \texttt{n\_lighthouses}.\\[3pt]
+  \textbf{\texttt{driver}}: only for the time span and the checks.\\[3pt]
+  \textit{Not used}: \texttt{acc\_x}, \texttt{acc\_y} (lateral and forward acceleration).\\[3pt]
+  \textit{Name}: despite ``calibrated'', the gyro is raw: bias $-0.042$ rad/s and scale 1.03 in these bags.};
+
+\node[box=prv, text width=150mm] (pre) at ($(msgs.north east)+(6mm,0)$) {\ttl{3. Pre-processing (\texttt{load()})}
+  \textbf{3.1 HTC quality and time span:} as in steps 1--4 (\texttt{n\_lighthouses} $\ge \hc{4}$; only HTC samples inside the
+  time span of the driver \emph{and} of the gyro).\\[3pt]
+  \textbf{3.2 Gyro integral:} $G$ = cumulative trapezoid of $\omega_m$ over the gyro time stamps, starting at 0, then read at
+  each HTC time $t_i$ by linear interpolation.\\[3pt]
+  \textbf{3.3 HTC yaw:} $\psi_i$ unwrapped in time (35 rad in the spin).\\[3pt]
+  \textbf{3.4 No ``moving'' selection:} the still samples are useful here, they measure $\beta$ alone.\\[3pt]
+  Result: \textbf{2461} triples $(G_i,\ \psi_i,\ t_i)$, 417 + 1093 + 951.};
+
+\node[row, fit=(bags)(msgs)(pre)] (r1) {};
+
+% =============================================================== row 2: model + assumptions
+\node[box=mod, text width=200mm] (model) at ($(r1.south west)+(0,-14mm)$) {\ttl{4. Model: integrate the gyro, compare with the HTC heading}
+  The gyro reads $\omega_m = k\,\omega + \beta$. Integrated from the start $t_{0,j}$ of bag $j$:
+  \[ G(t) - G(t_{0,j}) = k\,\big(\theta(t) - \theta(t_{0,j})\big) + \beta\,(t - t_{0,j}) . \]
+  With $\theta = \psi + \alpha$ and $\alpha$ constant, $\theta(t) - \theta(t_{0,j}) = \psi(t) - \psi(t_{0,j})$: \textbf{$\alpha$ cancels}. Moving the start
+  values into one intercept per bag:
+  \[ G_i = k\,\psi_i + \beta\,(t_i - t_{0,j}) + g_j + \varepsilon_i ,\qquad g_j = G(t_{0,j}) - k\,\psi_{0,j}, \]
+  \textbf{linear} in the five unknowns $(k, \beta, g_1, g_2, g_3)$. The filter then inverts the model:
+  $\omega = (\omega_m - \beta)/k$.\\[4pt]
+  \fcolorbox{modD}{white}{\parbox{192mm}{\textbf{Why integrate, instead of comparing rates.} The HTC yaw has 2--3$^\circ$ of noise per sample at 10 Hz:
+  differentiated, that is about 0.5 rad/s of noise on the rate, ten times the bias. Integrating the gyro instead averages its
+  noise, and the HTC yaw is compared where it is good: it does not drift.\\[2pt]
+  \textbf{Why the intercepts.} Each bag starts with its own unknown $G$ and $\psi$ offsets (the same role as $a_j$ in step 1);
+  they carry no information on $k$ or $\beta$ and are thrown away.}}};
+
+\node[box=ass, text width=200mm] (ass) at ($(model.north east)+(6mm,0)$) {\ttl{5. Assumptions (and how they are checked)}
+  \textbf{5.1 $k$, $\beta$ constant within the session}, the same in the three bags. \emph{Check}: $\beta$ of each bag alone with $k$
+  fixed: $-0.0396$, $-0.0422$, $-0.0428$ rad/s (spread 0.003). At rest, in the first 6 s of the straight run (HTC yaw
+  still to 0.18$^\circ$), the gyro mean is $-0.0418$ rad/s (figure d). \ok\\[2pt]
+  \textbf{5.2 \dots but not between sessions.} \warn\ Same day, earlier: \texttt{still.bag} (10:43) $-0.0023$ rad/s; the bags up to 12:03
+  between $+0.0005$ and $-0.0034$; then $-0.042$ from 12:27. \texttt{test\_3}: about $6\cdot10^{-4}$. The bias jumped by 0.04 rad/s in 30 min (box 10).\\[2pt]
+  \textbf{5.3 Gyro axis vertical.} A gyro tilted by $\gamma$ would read $k = \cos\gamma < 1$ (0.4\% at 5$^\circ$). Here $k > 1$, so it is a
+  real scale error, not a mounting tilt.\\[2pt]
+  \textbf{5.4 HTC yaw as reference}: its error, 2--3$^\circ$ and correlated over seconds (once per turn in the spin, slow
+  drift in the straight run, step 4), makes the residuals (sd 2.6--4.9$^\circ$) $\Rightarrow$ fit over whole bags, block bootstrap.\\[2pt]
+  \textbf{5.5 One clock}: gyro and HTC stamps from the robot. An offset $\delta t$ shifts the comparison by $\omega\,\delta t$, which goes into
+  the noise, not into $k$ or $\beta$ (constant rates).\\[2pt]
+  \textbf{5.6 Start of the straight run}: the robot yaws $+3.6^\circ$ and back at 8--10 s; the gyro (figure d) and the HTC (step 4) both see
+  it: it is real motion and fits the model. \ok};
+
+\node[row, fit=(model)(ass)] (r2) {};
+
+% =============================================================== row 3: regression + identifiability
+\node[box=reg, text width=200mm] (reg) at ($(r2.south west)+(0,-14mm)$) {\ttl{6. Regression: ordinary least squares, all bags pooled}
+  \[
+  \underbrace{\begin{bmatrix} G_1\\ \vdots\\ G_{2461}\end{bmatrix}}_{\mathbf y}
+  =
+  \underbrace{\begin{bmatrix} \psi_i & t_i - t_{0,j} & \mathbf 1_1 & \mathbf 1_2 & \mathbf 1_3 \end{bmatrix}}_{A,\ 2461\times5}
+  \begin{bmatrix} k\\ \beta\\ g_1\\ g_2\\ g_3\end{bmatrix} + \boldsymbol\varepsilon ,
+  \qquad \hat{\mathbf x} = \arg\min\lVert\mathbf y - A\mathbf x\rVert^2 = (A\T A)^{-1}A\T\mathbf y .
+  \]
+  Rows 1--417 straight, 418--1510 spin, 1511--2461 circle; one regression on the real data (\texttt{lstsq}).\\[3pt]
+  \textbf{Conditioning}: $\kappa(A) = 185$, 12.8 with normalised columns (scale artefact as in step 1; the hard direction is
+  the trade-off $k \leftrightarrow \beta$, box 7).\\[3pt]
+  \textbf{Estimate}: $\hat k = 1.02967$, $\hat\beta = -0.04237$ rad/s; $\hat g$ = $-2.188$, $-1.062$, $-1.380$ rad (discarded).\\[3pt]
+  \textbf{Residual sd}: straight 3.1$^\circ$, spin 2.6$^\circ$, circle 4.9$^\circ$ (max 16$^\circ$, figure b), the HTC yaw error.\\[3pt]
+  \textbf{With $k$ forced to 1}: $\beta = -0.0352$ and the residual sd doubles to 5.9$^\circ$: the scale error is real.};
+
+\node[box=reg, text width=200mm] (ident) at ($(reg.north east)+(6mm,0)$) {\ttl{7. Identifiability: why three bags (figure c)}
+  In a bag with a constant turning rate $\psi \approx \omega t$, so the columns $\psi_i$ and $t_i$ are almost proportional: $k$ and $\beta$
+  cannot be told apart. End to end, each bag gives \emph{one} equation, a line in the $(\beta, k)$ plane:
+  \[ \Delta G = k\,\Delta\psi + \beta\,T \quad\Longrightarrow\quad k = \frac{\Delta G - \beta\,T}{\Delta\psi} ,\qquad
+  \frac{\partial k}{\partial\beta} = -\frac{T}{\Delta\psi} . \]
+  Straight: $\Delta\psi \approx 0$, a vertical line, it gives $\beta$ alone. Spin: slope $-3.1$ s. Circle: slope $-7.2$ s.\\[3pt]
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}{@{}lll@{}}
+  \toprule
+  bags used & $k$ & $\beta$ [rad/s] \\
+  \midrule
+  each alone, $k$ and $\beta$ free & 0.017 / 0.013 / $-0.006$ & nonsense ($\kappa_{\text{norm}}$ 126--1102) \\
+  straight + spin & 1.021 & $-0.0394$ \\
+  straight + circle & 1.002 & $-0.0390$ \\
+  spin + circle & 1.033 & $-0.0432$ \\
+  \textbf{all three (used)} & \textbf{1.0297} & $\mathbf{-0.0424}$ \\
+  $\beta$ fixed at the value at rest $-0.0418$ & 1.025 (spin), 1.019 (circle) & \\
+  \bottomrule
+  \end{tabular}\\[3pt]
+  \warn\ The pairs differ more than the CI: 0.001 rad/s of bias moves $k$ by 0.3\% (spin) to 0.7\% (circle). A realistic
+  uncertainty of $k$ is about $\pm1\%$ (the pairs span 1.00--1.03); $\beta$ is solid within $\pm0.002$ rad/s.};
+
+\node[row, fit=(reg)(ident)] (r3) {};
+
+% =============================================================== row 3b: bootstrap
+\node[box=sol, text width=406mm] (boot) at ($(r3.south west)+(0,-14mm)$) {\ttl{8. Uncertainty: moving-block bootstrap (same procedure as step 1, box 8 there)}
+  \begin{minipage}[t]{196mm}
+  The regression of box 6 is done \textbf{once}. In each of the $B = \hc{1000}$ resamples (seed \hc{0}) every bag is rebuilt from
+  blocks of \hc{20} consecutive HTC samples (2 s) with random starts, drawn with repetition, and the same regression is redone.
+  The 95\% CI is the 2.5 and 97.5 percentiles.\\[2pt]
+  \textbf{Result}: $k$ [1.0257, 1.0335], sd 0.0020; $\beta$ [$-0.04346$, $-0.04110$], sd 0.0006 rad/s.
+  \textbf{Correlation $-0.97$}: the cloud is a thin line along the trade-off of box 7 (figure c), like $P$, $Q$ in step 1.
+  \end{minipage}\hspace{8mm}%
+  \begin{minipage}[t]{196mm}
+  \textbf{Block length} (the HTC yaw error is correlated over more than 2 s):\\[2pt]
+  \begin{tabular}{@{}lllll@{}}
+  \toprule
+  block & 95\% CI of $k$ & sd & 95\% CI of $\beta$ & sd \\
+  \midrule
+  2 s (used) & [1.0257, 1.0335] & 0.0020 & [$-0.0435$, $-0.0411$] & 0.0006 \\
+  5 s & [1.0237, 1.0357] & 0.0030 & [$-0.0441$, $-0.0405$] & 0.0009 \\
+  10 s & [1.0220, 1.0380] & 0.0041 & [$-0.0449$, $-0.0399$] & 0.0013 \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  \textbf{Not included}: the change of $\beta$ between bags (box 7) and between sessions (box 5.2).
+  \end{minipage}};
+
+\node[row, fit=(boot)] (r3b) {};
+
+% =============================================================== row 4: solution + figure
+\node[box=sol, text width=130mm] (sol) at ($(r3b.south west)+(0,-14mm)$) {\ttl{9. Solution of step 5}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{@{}llll@{}}
+  \toprule
+   & estimate & 95\% CI & rel.\ sd \\
+  \midrule
+  $k$ & \textbf{1.0297} & [1.0257, 1.0335] & 0.19\% \\
+  $\beta$ & \textbf{$-0.04237$ rad/s} & [$-0.04346$, $-0.04110$] & 1.4\% \\
+  $g_1, g_2, g_3$ & \multicolumn{2}{l}{$-2.19$, $-1.06$, $-1.38$ rad \quad nuisance} & \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize rel.\ sd = sd of the 1000 bootstrap values / estimate.}\\[4pt]
+  \textbf{Meaning}: the gyro reads 3\% too much, and $-0.042$ rad/s = $-2.4^\circ$/s when still.\\[3pt]
+  \textbf{Realistic uncertainty} (box 7): $k$ about $\pm1\%$ (pairs 1.00--1.03), $\beta$ = $-0.040$ to $-0.043$ rad/s.\\[3pt]
+  \textbf{What an error costs} (gyro alone, no HTC):\\[1pt]
+  \begin{tabular}{@{}ll@{}}
+  \toprule
+  error & heading error \\
+  \midrule
+  1\% of $k$ & 3.6$^\circ$ per turn \\
+  0.001 rad/s of $\beta$ & 3.4$^\circ$ per minute \\
+  no bias correction & 146$^\circ$ per minute \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  These values hold only for the \texttt{giro\_*} session (box 10).};
+
+\node[anchor=north west, inner sep=0pt] (fig) at ($(sol.north east)+(6mm,0)$)
+  {\includegraphics[width=272mm]{figures/step5_gyro.png}};
+\node[anchor=north west, align=left, text width=272mm, font=\footnotesize] (figcap) at ($(fig.south west)+(0,-1mm)$)
+  {\textbf{How to read it.}
+  \textbf{(a)} Heading change in the three bags: HTC yaw (thick, light), raw gyro integral (dashed: it drifts down by 2.4$^\circ$/s)
+  and the corrected gyro $(G - \hat\beta t)/\hat k$ (thin), which lies on the HTC.
+  \textbf{(b)} Residuals of the regression: a few degrees, the HTC yaw error, with slow swings (correlated noise).
+  \textbf{(c)} Each bag alone fixes only a line of possible $(\beta, k)$ (end to end, box 7): the straight run a vertical line (it sees
+  only the bias), spin and circle sloped lines. The pooled estimate (black) and the bootstrap cloud lie where the lines come
+  together; the spread of the crossings (1.00--1.03) is the systematic uncertainty of $k$. Dotted: the bias measured at rest.
+  \textbf{(d)} Raw gyro at the start of the straight run: at rest it reads $-0.042$ rad/s, the bias itself; at 8--10 s the robot yaws at the start.};
+
+\node[row, fit=(sol)(fig)(figcap)] (r4) {};
+
+% =============================================================== row 4b: all bags
+\node[box=ass, text width=406mm] (all) at ($(r4.south west)+(0,-14mm)$) {\ttl{10. Bias and scale in all the bags: why \texttt{mads.ini} uses $\beta = 0$, $k = 1$}
+  \begin{minipage}[t]{150mm}
+  \textbf{How to estimate the bias (procedure).}
+  \begin{enumerate}\itemsep1pt
+  \item Find the \textbf{standstill} samples: encoder counts not changing (no tick in 0.5 s) \emph{and} HTC yaw steady
+  (the robot may be moved by hand with the wheels still, as in \texttt{scivolamento\_100}).
+  \item $\hat\beta$ = \textbf{mean of $\omega_m$} over them (or the slope of $G$ in that interval). Every bag but the two
+  \texttt{giro\_*} that start moving begins with 6--18 s at rest: enough, the gyro sd is 0.001 rad/s per sample.
+  \item \textbf{Scale} with that $\hat\beta$ fixed: regression $G_i - \hat\beta\,t_i = k\,\psi_i + g$ on a bag that turns a lot,
+  with a clean HTC (residual of a few degrees).
+  \end{enumerate}
+  \textbf{Conclusion.} Outside the \texttt{giro\_*} session the bias is a few $10^{-4}$ to $2\cdot10^{-3}$ rad/s and changes sign from one
+  bag to the next: it is noise around zero, not a constant, and \textbf{a fixed value cannot compensate it} (whatever value one
+  picks is wrong for the next bag). The scale is 1 within $\pm2\%$. The $\beta$, $k$ of the \texttt{giro\_*} session (an anomalous
+  start-up of the IMU, probably) would be wrong by 0.04 rad/s and 3\% on every other bag.\\[2pt]
+  $\Rightarrow$ \texttt{mads.ini}: \ini{imu.bias = 0.0}, \ini{imu.scale = 1.0} (\texttt{[async\_fusion]}), \ini{gyro\_bias = 0.0} (\texttt{[fuse\_filter]}).
+  The 3rd-order complementary filter learns the residual bias from the HTC (zero steady-state error for a constant bias).
+  \end{minipage}\hspace{8mm}%
+  \begin{minipage}[t]{240mm}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}[t]{@{}lllrrl@{}}
+  \toprule
+  bag & start (15/12) & at rest & $\hat\beta$ at rest [rad/s] & $k$ ($\beta$ fixed) & note \\
+  \midrule
+  \texttt{still} & 10:43 & 191 s & $-0.0023$ & -- & drifts $-0.0012 \to -0.0034$ in 3 min \\
+  \texttt{walls} & 10:53 & 11 s & $-0.0002$ & -- & HTC yaw jumps: $k$ not measurable \\
+  \texttt{giretto} & 11:05 & 15 s & $-0.0003$ & 0.991 & \\
+  \texttt{giretto\_1.5s} & 11:21 & 12 s & $+0.0003$ & 1.010 & \\
+  \texttt{giretto\_lungo\_100} & 11:29 & 18 s & $+0.0005$ & -- & HTC yaw jumps \\
+  \texttt{scivolamento\_100} & 11:38 & 16 s & $-0.0015$ & 0.984 & moved by hand \\
+  \texttt{rotazione\_100} & 12:03 & 15 s & $-0.0009$ & \textbf{1.002} & the cleanest: 19 rad of yaw, residual 3.0$^\circ$ \\
+  \midrule
+  \texttt{giro\_0\_15} & 12:27 & 0 s & ($-0.0428$, given $k$) & & \multirow{3}{*}{\textbf{anomalous session}: boxes 1--9} \\
+  \texttt{giro\_15\_15} & 12:33 & 6 s & $\mathbf{-0.0418}$ & 1.030 (pooled) & \\
+  \texttt{giro\_-15\_15} & 12:35 & 0 s & ($-0.0422$, given $k$) & & \\
+  \midrule
+  \texttt{test\_3} (8/10) & 08:29 & 9 s & $+0.0006$ & 0.978 & turns only 4.5 rad \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize Times as written in the bag time stamps. ``At rest'' = standstill at the start of the bag.}
+  \end{minipage}};
+
+% =============================================================== row 5: where it is used
+\node[box=use, text width=406mm] (use) at ($(all.south west)+(0,-14mm)$) {\ttl{11. From step 5 to the values in use: is this really what runs?}
+  The filter integrates $\omega = (\omega_m - \beta)/k$ between two encoder messages, with the \textbf{nominal} $\beta = 0$, $k = 1$ (box 10): the step 5 values are \emph{not} used.\\[4pt]
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{@{}p{78mm}p{92mm}p{120mm}p{100mm}@{}}
+  \toprule
+  where & values & check & verdict \\
+  \midrule
+  \texttt{mads.ini} \texttt{[async\_fusion]} (our plugin) &
+  \ini{imu.bias = 0.0}, \ini{imu.scale = 1.0} &
+  \texttt{d\_delta\_G = ((g\_now - g\_ref) - gyro\_bias * dt) / gyro\_scale} (\texttt{async\_fusion.hpp}) &
+  \ok\ nominal (box 10) \\
+  \texttt{mads.ini} \texttt{[fuse\_filter]} (colleague's plugin) &
+  \ini{gyro\_bias = 0.0}, \ini{bias\_calib\_time = 0} &
+  no key for the scale (it assumes 1, as we do); start-up bias estimate available but off &
+  \ok\ nominal \\
+  \texttt{[rerun\_sink]}, \texttt{[odometry\_to\_path\_filter]} &
+  -- & do not use the gyro & -- \\
+  replay of the \texttt{giro\_*} bags &
+  same 0 and 1 &
+  their bias is $-0.042$ rad/s, their scale 1.03 &
+  \warn\ the filter must learn it (box below) \\
+  \bottomrule
+  \end{tabular}\\[4pt]
+  \textbf{What it does in the filter.} The attitude filter is a 3rd-order complementary pair: a constant bias makes the gyro
+  heading a ramp, which a type-3 loop follows with \textbf{zero steady-state error} (its state $z_2$ becomes the bias). A residual
+  bias of $10^{-3}$ rad/s is invisible; the 0.042 rad/s of the \texttt{giro\_*} bags gives a transient of about 4$^\circ$ that decays in
+  30--60 s (simulation of the attitude loop, $f_c$ = 0.03 Hz). Without HTC (\texttt{coast\_order = 0}) the learned bias is not applied
+  and the heading drifts by $\beta_{\text{err}}\,\Delta t$.};
+
+% =============================================================== arrows between rows
+\draw[arr] (r1.south) -- node[lab, right=2pt] {2461 triples $(G_i,\ \psi_i,\ t_i)$} (r1.south |- r2.north);
+\draw[arr] (r2.south) -- node[lab, right=2pt] {linear model $G = k\,\psi + \beta\,t + g_j$} (r2.south |- r3.north);
+\draw[arr] (r3.south) -- node[lab, right=2pt] {$\hat k$, $\hat\beta$ (once) $+$ the same regression to repeat} (r3.south |- r3b.north);
+\draw[arr] (r3b.south) -- node[lab, right=2pt] {95\% CI} (r3b.south |- r4.north);
+\draw[arr] (r4.south) -- node[lab, right=2pt] {$k$, $\beta$ of one session} (r4.south |- all.north);
+\draw[arr] (all.south) -- node[lab, right=2pt] {nominal $\beta = 0$, $k = 1$ $\to$ \texttt{mads.ini}} (all.south |- use.north);
+
+\end{tikzpicture}
+\end{document}

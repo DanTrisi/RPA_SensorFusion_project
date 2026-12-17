@@ -1,0 +1,591 @@
+% Calibration of the odometry, HTC mounting and gyro of the RPA De Cecco robot.
+% Build:  pdflatex calibration_report.tex  (twice, for the references)
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=22mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{float}
+
+\sisetup{detect-all, separate-uncertainty=true}
+\setlist{nosep, leftmargin=*}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\p}{\mathbf{p}}
+\newcommand{\dd}{\mathbf{d}}
+\newcommand{\T}{^{\mathsf T}}
+
+\title{Calibration of the odometry, HTC mounting and gyro\\
+\large RPA De Cecco robot, MADS homework (\code{async\_fusion} filter)}
+\author{}
+\date{Data recorded on 15 December 2026}
+
+\begin{document}
+\sloppy
+\maketitle
+
+\begin{abstract}
+The wheel radii $r_R, r_L$ and the wheel base $b$ of the differential-drive robot, the lever arm
+$\dd$ and mounting yaw $\alpha$ of the HTC Vive tracker, and the scale $k$ and bias $\beta$ of the
+yaw gyro are estimated from three recordings (straight line, spin on the spot, circle), using the
+HTC as the reference. Every parameter is obtained from a linear least-squares regression over the
+whole time series. The HTC noise is large from sample to sample but has no drift, so it averages
+out. Confidence intervals come from a moving-block bootstrap. The calibrated encoder odometry
+reduces the trajectory error of encoders-only dead reckoning from \SI{16.4}{cm} to \SI{3.4}{cm}
+(spin) and from \SI{7.9}{cm} to \SI{4.0}{cm} (circle). Two facts matter for the filter. The lever
+arm hardcoded on the robot to compute \code{Htracker} is wrong: with it the wheel midpoint circles
+with \SI{16.5}{cm} RMS radius during a spin on the spot. The tracker is also mounted about
+\ang{6.7} off the driving direction (two independent estimates, from the straight run and from
+the circle, combined). The gyro has a bias of \SI{-0.042}{rad/s} and a scale of 1.03 in this session\
+only; in all the other bags the bias at standstill is between \SI{-0.0023}{} and \SI{+0.0006}{rad/s}, with\
+changing sign, and the scale is about 1, so \code{mads.ini} keeps the nominal values (bias 0, scale 1).
+\end{abstract}
+
+\tableofcontents
+
+%=====================================================================================
+\section{Purpose and results}
+
+The filter \code{async\_fusion} integrates the wheel encoders and the gyro, and corrects them with
+the HTC. Its encoder model uses the wheel radius and wheel base from \code{mads.ini}, and it takes
+the HTC pose as the pose of the wheel midpoint. Systematic errors in these quantities cannot be
+removed by the complementary filter: they show up as a slowly growing error that the HTC must keep
+correcting, and as a wrong trajectory whenever the HTC is lost. This report measures them.
+
+\begin{table}[H]
+\centering
+\caption{Estimated parameters (95\% confidence intervals, moving-block bootstrap, $B=1000$).}
+\label{tab:results}
+\small
+\begin{tabular}{lllll}
+\toprule
+Parameter & Symbol & Nominal & Estimate & 95\% CI \\
+\midrule
+right wheel radius & $r_R$ & \SI{0.0880}{m} & \SI{0.08838}{m} & [0.08663, 0.09034] m \\
+left wheel radius  & $r_L$ & \SI{0.0880}{m} & \SI{0.08882}{m} & [0.08727, 0.09072] m \\
+radius ratio       & $r_R/r_L$ & 1 & 0.99499 & [0.98936, 0.99967] \\
+mean radius        & $\bar r$ & \SI{0.0880}{m} & \SI{0.08860}{m} & -- \\
+wheel base         & $b$ & \SI{0.880}{m} & \SI{0.8999}{m} & [0.8832, 0.9198] m \\
+lever arm, tracker frame & $d_x$ & \SI{0.6700}{m} & \SI{0.5285}{m} & [0.5238, 0.5333] m \\
+                         & $d_y$ & \SI{0.3174}{m} & \SI{0.3960}{m} & [0.3910, 0.4016] m \\
+mounting yaw, straight run & $\alpha$ & \ang{0} & \ang{6.20} & [\ang{5.48}, \ang{7.22}] \\
+mounting yaw, circle (ICR) & $\alpha$ & \ang{0} & \ang{7.11} & [\ang{6.27}, \ang{7.94}] \\
+mounting yaw, \textbf{combined} & $\alpha$ & \ang{0} & \textbf{\ang{6.68}} & $\pm\ang{0.59}$ (0.1166 rad) \\
+gyro scale         & $k$ & 1 & 1.0297 & [1.0257, 1.0335] \\
+gyro bias          & $\beta$ & \SI{0}{rad/s} & \SI{-0.04237}{rad/s} & [$-0.04346$, $-0.04110$] rad/s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Values for \code{mads.ini}, section \code{[async\_fusion]}:
+\code{wheel\_radius = 0.08860} (the plugin has a single radius, so the mean of $r_R$ and $r_L$ is
+used), \code{wheel\_base = 0.8999}, and the nominal \code{imu.bias = 0}, \code{imu.scale = 1}: the gyro
+values above hold only for this session (Section~\ref{sec:gyro-all}). The plugin also takes
+\code{htc.lever\_arm = [0.5285, 0.3960]} and
+\code{htc.yaw\_offset = 0.1166}, the combined $\alpha$ (Sections~\ref{sec:alpha-circle}
+and~\ref{sec:apply}).
+
+%=====================================================================================
+\section{Data}
+\label{sec:data}
+
+\subsection{Recordings}
+The robot was driven with the speed controller of the two wheels (\code{FSM/set\_point},
+\code{mode = "speed"}), with constant set points \code{sx} (left) and \code{dx} (right) in the
+driver's units (column (sx, dx) of Table~\ref{tab:bags}; start times are local). The recordings were made with \code{mads record} (MADS v3, bag format version 1)
+on 15 December 2026, all in the same session:
+
+\begin{table}[H]
+\centering
+\caption{Recordings. The set point is in the units of the driver; only the straight run contains
+the \code{FSM/set\_point} message, the other two are named after it.}
+\label{tab:bags}
+\small
+\begin{tabular}{llrrrrr}
+\toprule
+Role & Bag & (sx, dx) & Start & HTC samples & Duration & $\Delta\psi_{\mathrm{HTC}}$ \\
+\midrule
+straight & \code{giro\_15\_15.bag}  & (15, 15)  & 12:33:06 & 417  & \SI{41.7}{s}  & \SI{+0.002}{rad} \\
+spin     & \code{giro\_-15\_15.bag} & ($-15$, 15) & 12:35:28 & 1093 & \SI{109.4}{s} & \SI{+35.20}{rad} \\
+circle   & \code{giro\_0\_15.bag}   & (0, 15)   & 12:27:56 & 951  & \SI{95.1}{s}  & \SI{+13.20}{rad} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Encoder counts over the recordings: straight $\Delta n_L = 37641$, $\Delta n_R = 37660$; spin
+$\Delta n_L = -116232$, $\Delta n_R = 116248$; circle $\Delta n_L = 13670$, $\Delta n_R = 101089$.
+In the circle the left wheel, at set point 0, still moved by 13.5\% of the right one. In the straight run the robot is
+still for the first \SI{6}{s}.
+
+\subsection{Topics and fields used}
+\begin{itemize}
+\item \code{driver} (about \SI{124}{Hz}): \code{encoders.left}, \code{encoders.right}, cumulative
+  ticks; $N = 4096$ ticks per wheel revolution.
+\item \code{calibrated\_imu} (\SI{20}{Hz} in these bags): \code{gyro}, yaw rate in rad/s, counter-clockwise
+  positive. Despite the topic name the data are not calibrated.
+\item \code{htc} (\SI{10}{Hz}): \code{Htracker\_raw.pose.H}, the $4\times4$ homogeneous pose of the
+  tracker in the arena frame; \code{n\_lighthouses}. The field \code{Htracker} is not used: it is
+  \code{Htracker\_raw} moved by a lever arm hardcoded on the robot, which this calibration
+  re-estimates.
+\item Time: the field \code{timestamp.\$date} of each message, written on the robot (same Raspberry
+  Pi clock for the three topics, \SI{1}{ms} resolution). The recording time of the bag is not
+  used, so network delays do not enter.
+\end{itemize}
+
+\subsection{Pre-processing}
+\begin{enumerate}
+\item \textbf{Reading.} The bags are read directly in Python by \code{scripts/mads\_bag.py}, an
+  implementation of the bag format of \code{mads-src/MADS/src/bag.hpp}. A record holds
+  [timestamp][topic][parts]. A JSON message is one part (raw Snappy-compressed, or plain text) or
+  two parts (12-byte \code{MADS} frame header, then JSON text). Snappy is decompressed by a
+  pure-Python decoder, so MADS is not needed.
+\item \textbf{Encoders.} Cumulative counts $n_L(t)$, $n_R(t)$ are rebuilt from the differences of
+  consecutive messages. A difference larger than 1024 ticks in one step (\SI{8}{ms}) is treated
+  as a reset and set to zero, the same threshold as \code{async\_fusion}. No such step occurs in
+  these bags.
+\item \textbf{HTC.} Samples with \code{n\_lighthouses} $< 4$ are dropped (5 samples at the end of
+  the straight run, where the yaw jumps by \SI{0.2}{rad}). The yaw of the tracker is
+  $\psi = \operatorname{atan2}(R_{10}, R_{00})$, unwrapped in time.
+\item \textbf{Common time base.} All quantities are evaluated at the HTC times $t_i$. The encoder
+  counts are interpolated linearly, an error below one tick. The gyro is first integrated over
+  its own samples with the trapezoidal rule, $G(t) = \int_{t_0}^{t} \omega_m\,\mathrm{d}t$, and
+  then interpolated. Only HTC samples inside the time span of both the driver and the gyro are
+  kept.
+\end{enumerate}
+
+%=====================================================================================
+\section{Models and notation}
+\label{sec:models}
+
+\subsection{Differential-drive odometry}
+With $c = 2\pi/N$, the arc travelled by each wheel and the motion of the wheel midpoint are
+\begin{align}
+s_R(t) &= c\, r_R\, n_R(t), \qquad s_L(t) = c\, r_L\, n_L(t), \label{eq:wheels}\\
+\Delta s &= \tfrac12\left(\Delta s_R + \Delta s_L\right), \qquad
+\Delta\theta = \frac{\Delta s_R - \Delta s_L}{b}. \label{eq:unicycle}
+\end{align}
+This is the model of \code{async\_fusion} (step 1), with separate radii. Summing
+\eqref{eq:unicycle} over any sequence of steps gives the key property used below. The heading
+change is \emph{linear in the cumulative counts}, whatever the path:
+\begin{equation}
+\theta(t) - \theta(t_0) = \frac{c}{b}\Big(r_R\,[n_R(t) - n_R(t_0)] - r_L\,[n_L(t) - n_L(t_0)]\Big).
+\label{eq:heading}
+\end{equation}
+The position needs the integration of $\Delta s\,(\cos\theta, \sin\theta)$ with the midpoint rule:
+\begin{equation}
+\theta_k = \theta_{k-1} + \Delta\theta_k, \qquad
+\p_k = \p_{k-1} + \Delta s_k\begin{bmatrix}\cos(\theta_{k-1} + \Delta\theta_k/2)\\
+\sin(\theta_{k-1} + \Delta\theta_k/2)\end{bmatrix}.
+\label{eq:dr}
+\end{equation}
+Only $r/N$ is identifiable from the data. $N = 4096$ is fixed and all errors go into $r$.
+
+\subsection{HTC tracker}
+The HTC gives the pose of the tracker, $\p_{\mathrm{raw}}$ and $\R$. The tracker is rigidly mounted at
+a lever arm $\dd = [d_x, d_y, 0]\T$ from the wheel midpoint, expressed in the tracker frame, and its
+$x$ axis makes an angle $\alpha$ with the driving direction of the robot:
+\begin{equation}
+\p_{\mathrm{raw}} = \p_{m} + \R\,\dd
+\quad\Longleftrightarrow\quad
+\p_m = \p_{\mathrm{raw}} - \R\,\dd, \qquad
+\theta = \psi + \alpha .
+\label{eq:lever}
+\end{equation}
+Only the horizontal components are used: $\p$ is the first two rows and $\R\dd$ uses the upper
+$2\times2$ block of $\R$, since $d_z = 0$. On the robot, \code{Htracker} is computed as
+\eqref{eq:lever} with $\dd_0 = [0.670, 0.3174, 0]\T$ and $\alpha = 0$. In all 682 HTC messages of
+the earlier recording \code{test\_3.bag}, $\R$ is identical in \code{Htracker} and
+\code{Htracker\_raw}, and $\R\T(\p_{\mathrm{raw}} - \p)$ equals $\dd_0$ to \SI{e-7}{m}.
+
+\subsection{Gyro}
+\begin{equation}
+\omega_m = k\,\dot\theta + \beta + \text{noise}
+\quad\Rightarrow\quad
+G(t) = k\,[\theta(t) - \theta(t_0)] + \beta\,(t - t_0).
+\label{eq:gyro}
+\end{equation}
+
+%=====================================================================================
+\section{Assumptions}
+\label{sec:assumptions}
+\begin{enumerate}[label=A\arabic*.]
+\item \textbf{Rigid planar motion.} The robot moves on a flat floor, and the tracker is rigidly
+  attached to it.
+\item \textbf{Rolling without slipping} in the steady parts of the runs. The regressions keep an
+  intercept, so a slip at the start (observed, about \SI{13}{cm} in the straight run,
+  Section~\ref{sec:limits}) shifts the offset but not the slope. Wheel scrubbing during the spin is
+  absorbed into an \emph{effective} wheel base $b$, which is what the filter needs.
+\item \textbf{Constant parameters} within the session: $r_R, r_L, b, \dd, \alpha, k, \beta$ are
+  the same in the three bags. The gyro bias is checked bag by bag (Table~\ref{tab:gyrobias}).
+\item \textbf{HTC as reference.} Its error is zero-mean, with no drift and no scale error, but it
+  is large and autocorrelated over a few seconds (yaw residual standard deviation \ang{2.3} to
+  \ang{3.6}, position 1 to \SI{3}{cm}, Figure~\ref{fig:data}). The HTC is used only through
+  regressions over many samples, never as a single sample.
+\item \textbf{One clock.} The timestamps of encoders, gyro and HTC come from the same clock, with
+  no latency between topics. An earlier analysis of the filter found no measurable HTC latency.
+\item \textbf{Straight run.} The heading is constant in the straight run. This is checked: the HTC
+  yaw changes by \SI{0.002}{rad} over \SI{5}{m}, and the calibrated encoder heading by less than
+  \SI{0.03}{rad}.
+\item \textbf{Spin about the midpoint.} The instantaneous centre of rotation in the spin is the
+  wheel midpoint. With $r_R/r_L = 0.995$ and $|\Delta n_R| \approx |\Delta n_L|$ it moves along
+  the axle by $\frac b2\,\frac{r_R n_R + r_L n_L}{r_R n_R - r_L n_L} \approx \SI{1}{mm}$, which is
+  negligible.
+\item \textbf{Vertical lever arm.} $d_z = 0$. The tracker tilts by \ang{5} to \ang{15}, so a
+  vertical offset would add horizontal noise (Section~\ref{sec:limits}).
+\end{enumerate}
+
+%=====================================================================================
+\section{Estimation procedure}
+\label{sec:procedure}
+The procedure has five steps, each a linear least-squares problem. Index $i$ runs over the HTC
+samples of a bag, and index $j$ over the bags. Every bag has its own unknown initial value, so
+every regression pooled over bags has one intercept per bag.
+
+\subsection{Step 1: wheel radii over wheel base, from the yaw (all bags)}
+By \eqref{eq:heading} and \eqref{eq:lever}, with $P = r_R/b$ and $Q = r_L/b$:
+\begin{equation}
+\psi_i = P\, c\, n_{R,i} - Q\, c\, n_{L,i} + a_j + \varepsilon_i .
+\label{eq:step1}
+\end{equation}
+The offset $\alpha$ is constant and goes into $a_j$. The three manoeuvres weigh the two columns
+differently: $n_L \approx -n_R$ in the spin (sensitive to $P + Q$), $n_L \approx 0.135\,n_R$ in
+the circle, and $n_L \approx n_R$ in the straight run (sensitive to $P - Q$, where the true yaw
+change is about 0). So $P$ and $Q$ are separately identifiable. This step uses about 2460
+samples, over \SI{48}{rad} of total rotation.
+
+\subsection{Step 2: wheel base and radii, from the distance (straight run)}
+Only the samples where the robot moves are used: encoder speed above \SI{1}{mm} per HTC sample,
+i.e.\ \SI{1}{cm/s}. The tracker positions are fitted with a line by principal component analysis,
+with direction $\mathbf u$ oriented along the travel, and projected onto it:
+$s_i = (\p_{\mathrm{raw},i} - \bar\p)\cdot\mathbf u$. With constant heading, $\R\dd$ is constant,
+so the tracker line is parallel to the midpoint line and $\dd$ is not needed. By
+\eqref{eq:wheels}, $s = \frac c2(r_R n_R + r_L n_L) = b\,\frac c2(P n_R + Q n_L)$, and
+\begin{equation}
+s_i = b\, x_i + a + \varepsilon_i, \qquad x_i = \tfrac c2\left(P\,n_{R,i} + Q\,n_{L,i}\right),
+\qquad\Rightarrow\qquad r_R = P\,b,\quad r_L = Q\,b .
+\label{eq:step2}
+\end{equation}
+
+\subsection{Step 3: lever arm, from the spin}
+In the spin the midpoint is still, $\p_m = \p_0$, so by \eqref{eq:lever}
+\begin{equation}
+\p_{\mathrm{raw},i} = \p_0 + \R_i\,\dd + \boldsymbol\varepsilon_i ,
+\label{eq:step3}
+\end{equation}
+which gives $2n$ equations in the four unknowns $\p_0$ and $(d_x, d_y)$. The tracker turns 5.6
+times, so $\R_i$ spans all directions and $\dd$ is well determined.
+
+\subsection{Step 4: mounting yaw, from the straight run}
+The driving direction is the direction of the fitted line, and $\theta = \psi + \alpha$:
+\begin{equation}
+\alpha = \operatorname{atan2}(u_y, u_x) - \arg\Big(\frac1n\sum_i e^{\,\mathrm i\,\psi_i}\Big),
+\label{eq:step4}
+\end{equation}
+computed on the moving samples, with the circular mean of the yaw.
+
+\subsection{Step 4b: mounting yaw, cross-check from the circle}
+\label{sec:alpha-circle}
+In the circle bag the left wheel is not still: it turns 13\,682 ticks against 101\,176 of the
+right wheel, and the ratio $q = s_L/s_R = 0.136$ stays between 0.133 and 0.139 over \SI{2}{s}
+windows (5--95\,\%). With a constant ratio the robot turns about a fixed point, the instantaneous
+centre of rotation (ICR). The ICR is on the wheel axis, to the left of the midpoint, at
+\begin{equation}
+\rho = \frac b2\,\frac{1+q}{1-q} = \SI{0.592}{m}
+\end{equation}
+(not at the left wheel, $b/2 = \SI{0.45}{m}$, which would need $q = 0$). The ICR is still, so the
+tracker obeys the same model as in the spin, \eqref{eq:step3}, with the ICR in place of the
+midpoint:
+\begin{equation}
+\p_{\mathrm{raw},i} = \mathbf c + \R_i\,\dd_C, \qquad
+\dd_C = \dd - R_z(\alpha)\begin{bmatrix}0\\ \rho\end{bmatrix}
+\end{equation}
+($\dd$ in the tracker frame, robot $y$ axis rotated by $\alpha$). $\dd_C$ comes from the same
+linear fit as step 3, so
+\begin{equation}
+\dd - \dd_C = \rho \begin{bmatrix}-\sin\alpha\\ \cos\alpha\end{bmatrix}
+\end{equation}
+gives $\alpha$ and $\rho$ without the straight run. Results (\code{scripts/check\_alpha\_circle.py},
+same block bootstrap, both bags resampled):
+$\alpha = \ang{7.11}$, 95\,\% interval [\ang{6.27}, \ang{7.94}], and
+$\rho = \SI{0.606}{m}$ [0.597, 0.615], against \SI{0.592}{m} from the encoders (\SI{0.581}{} to
+\SI{0.605}{m} over the interval of $b$).
+
+The two estimates of $\alpha$ differ by \ang{0.9}, 1.5 standard deviations, so they agree. They
+are independent (different bags, different principle: direction of motion against position of
+the ICR) and have similar uncertainty, so they are combined with inverse-variance weights:
+\begin{equation}
+\alpha = \frac{\alpha_S/\sigma_S^2 + \alpha_C/\sigma_C^2}{1/\sigma_S^2 + 1/\sigma_C^2}
+       = \ang{6.68} \pm \ang{0.30}\ (1\sigma) = \SI{0.1166}{rad},
+\end{equation}
+with $\sigma_S = \ang{0.44}$ (from the 95\,\% interval of step 4) and $\sigma_C = \ang{0.42}$.
+The lever arm $\dd$ has no second estimate: the circle only gives $\dd_C$, and $\dd$ enters it.
+A difference of \ang{0.5} in $\alpha$ moves the position by about \SI{8}{mm} per metre travelled,
+below the HTC noise.
+
+\subsection{Step 5: gyro scale and bias (all bags)}
+By \eqref{eq:gyro} with $\theta - \theta_0 = \psi - \psi_0$:
+\begin{equation}
+G_i = k\,\psi_i + \beta\,(t_i - t_{0,j}) + g_j + \varepsilon_i ,
+\label{eq:step5}
+\end{equation}
+with common $k$ and $\beta$ and one intercept per bag. As a check, $\beta$ is also fitted on each
+bag alone with $k$ fixed. In a single bag with constant turning rate, $k$ and $\beta$ cannot be
+separated. The three bags have different rates ($0$, $0.14$ and \SI{0.32}{rad/s}), so they can.
+
+\subsection{Uncertainty: moving-block bootstrap}
+The residuals are autocorrelated: the HTC error wanders over seconds (Figure~\ref{fig:calib},
+centre bottom). An ordinary bootstrap or the least-squares covariance would treat them as
+independent and give intervals that are too narrow. In each bag the samples are resampled in
+blocks of 20 consecutive samples (\SI{2}{s}) with random starts, up to the original length, and
+the indices are sorted to keep the time order. Steps 1 to 5 are then repeated. With $B = 1000$
+resamples (seed 0), the 2.5 and 97.5 percentiles give the 95\% confidence intervals.
+
+%=====================================================================================
+\section{Validation}
+\label{sec:validation}
+For each bag, the encoders alone are integrated with \eqref{eq:dr} at the driver rate, from the
+first HTC pose (midpoint and heading $\psi + \alpha$), once with the nominal parameters and once
+with the estimated ones. A single starting HTC sample is noisy (yaw about \ang{3}), so the
+dead-reckoned trajectory $\mathbf q_i$, resampled at the HTC times, is first rigidly aligned to the
+HTC midpoint $\p_{m,i}$. The alignment is the rotation $\mathbf{Q}$ and translation $\mathbf t$
+minimising $\sum_i\|\mathbf Q\mathbf q_i + \mathbf t - \p_{m,i}\|^2$, solved in closed form
+(Umeyama, no scale). The reported metrics are:
+\begin{itemize}
+\item the absolute trajectory error $\mathrm{ATE} = \big(\frac1n\sum_i\|\mathbf Q\mathbf q_i +
+  \mathbf t - \p_{m,i}\|^2\big)^{1/2}$;
+\item the final position error, as the mean over the last \SI{3}{s};
+\item the final heading error, as the circular mean over the last \SI{3}{s}, with the rotation of
+  $\mathbf Q$ added.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Encoders-only dead reckoning against the HTC: ATE / final position error [cm] / final
+heading error [deg].}
+\label{tab:validation}
+\begin{tabular}{lccc}
+\toprule
+Bag & nominal & calibrated ($r_R \neq r_L$) & calibrated, one radius $\bar r$ \\
+\midrule
+straight & 8.8 / 3.8 / $+5.2$  & 9.2 / 2.8 / $-1.8$ & 9.3 / 3.8 / $-1.0$ \\
+spin     & 16.4 / 15.6 / $+14.1$ & 3.4 / 3.6 / $+2.6$ & 3.4 / 3.5 / $+3.5$ \\
+circle   & 7.9 / 5.6 / $-2.6$  & 4.0 / 3.0 / $-1.4$ & 4.1 / 1.9 / $-0.2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+With the nominal parameters the heading after the spin is off by \ang{14} over \SI{35}{rad}
+(2.0\%), which matches the 2.3\% increase of $b$. After calibration the remaining errors are of
+the order of the HTC noise. In the straight run the ATE does not improve, because it is dominated by
+the wheel slip at the start and the along-track wobble of the HTC (Section~\ref{sec:limits}),
+not by the parameters.
+
+\begin{table}[H]
+\centering
+\caption{Gyro bias fitted on each bag alone, with $k = 1.0297$.}
+\label{tab:gyrobias}
+\begin{tabular}{lccc}
+\toprule
+& straight & spin & circle \\
+\midrule
+$\beta$ [rad/s] & $-0.0396$ & $-0.0422$ & $-0.0428$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The bias is consistent across the three bags. In the first \SI{6}{s} of the straight run, with the
+robot still, the raw gyro integral already drifts at this rate (Figure~\ref{fig:data}, top left).
+This confirms that the bias is real and not an artefact of the HTC.
+
+\subsection{Gyro bias and scale in all the bags}
+\label{sec:gyro-all}
+The bias can be measured directly, without the HTC regression: (1) find the standstill samples,
+where the encoder counts do not change (no tick in \SI{0.5}{s}) and the HTC yaw is steady (the robot
+can be moved by hand with the wheels still); (2) the bias is the mean of $\omega_m$ over them; (3) the
+scale follows from the regression $G_i - \hat\beta\,t_i = k\,\psi_i + g$ on a bag that turns a lot with a
+clean HTC. All bags except the two \code{giro\_*} that start moving begin with 6 to \SI{18}{s} at rest.
+
+\begin{table}[H]
+\centering
+\caption{Gyro bias at standstill (start of each bag) and scale with that bias fixed.}
+\label{tab:gyroall}
+\begin{tabular}{llrrl}
+\toprule
+bag & start & $\hat\beta$ at rest [rad/s] & $k$ & note \\
+\midrule
+\code{still} & 10:43 & $-0.0023$ & -- & drifts $-0.0012 \to -0.0034$ in 3 min \\
+\code{walls} & 10:53 & $-0.0002$ & -- & HTC yaw jumps \\
+\code{giretto} & 11:05 & $-0.0003$ & 0.991 & \\
+\code{giretto\_1.5s} & 11:21 & $+0.0003$ & 1.010 & \\
+\code{giretto\_lungo\_100} & 11:29 & $+0.0005$ & -- & HTC yaw jumps \\
+\code{scivolamento\_100} & 11:38 & $-0.0015$ & 0.984 & moved by hand \\
+\code{rotazione\_100} & 12:03 & $-0.0009$ & 1.002 & cleanest \\
+\code{giro\_15\_15} & 12:33 & $-0.0418$ & 1.030 & calibration session \\
+\code{test\_3} (October) & 08:29 & $+0.0006$ & 0.978 & turns only 4.5 rad \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Outside the \code{giro\_*} session the bias is a few $10^{-4}$ to $2\cdot10^{-3}$\,rad/s and changes sign
+from one bag to the next: it is noise around zero, so a fixed value cannot compensate it. The
+scale is 1 within $\pm2\%$. The \code{giro\_*} values (probably an anomalous start-up of the IMU)
+would be wrong by \SI{0.04}{rad/s} and 3\% on every other bag. \code{mads.ini} therefore keeps the
+nominal $\beta = 0$, $k = 1$ (\code{[async\_fusion] imu}, \code{[fuse\_filter] gyro\_bias}). The attitude
+filter of \code{async\_fusion} is a 3rd-order complementary pair: a constant bias is a ramp of the
+gyro heading, which it follows with zero steady-state error, so the residual bias is learned from
+the HTC (a transient of about \ang{4} for the \SI{0.042}{rad/s} of the \code{giro\_*} bags).
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/odometry_calibration.png}
+\caption{Top: encoders-only dead reckoning over each bag, aligned to the HTC, with nominal
+(orange) and calibrated (blue) parameters; HTC midpoint with the fitted $\dd$ in grey. Bottom
+left: wheel midpoint during the spin, computed with the hardcoded $\dd_0$ (RMS radius
+\SI{16.5}{cm}) and with the fitted $\dd$ (\SI{3.4}{cm}, about the HTC noise). Bottom centre: HTC
+yaw minus calibrated encoder yaw (residuals of step 1, mean removed). Bottom right: parameter
+table.}
+\label{fig:calib}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{figures/odometry_calibration_data.png}
+\caption{Input data. Top: heading change from the HTC, the calibrated encoders, the raw gyro
+integral (bias \SI{-0.042}{rad/s}) and the gyro corrected with $k$ and $\beta$. Bottom: speed of the
+wheel midpoint from finite differences of the HTC (noise of a few cm per sample) and from the
+encoders. Straight run: still for \SI{6}{s}, then about \SI{0.14}{m/s}. Circle: about
+\SI{0.08}{m/s}.}
+\label{fig:data}
+\end{figure}
+
+%=====================================================================================
+\section{Discussion and limitations}
+\label{sec:limits}
+\begin{itemize}
+\item \textbf{Hardcoded lever arm.} The lever arm used on the robot for \code{Htracker} is wrong,
+  in length (\SI{0.741}{m} against \SI{0.660}{m}) and in direction. Expressed in the robot frame
+  ($x$ forward, $y$ left, i.e.\ rotated by $-\alpha$), the fitted lever arm is
+  $[0.571, 0.332]$~m. It can be checked with a tape: from the centre of the wheel axle to the centre
+  of the tracker.
+\item \textbf{Mounting yaw.} The yaw of \code{Htracker} is the yaw of the tracker, so it differs
+  from the robot heading by $\alpha \approx \ang{6}$. A filter that takes it as the heading
+  projects every encoder step in a direction off by \ang{6}. The HTC position correction then
+  continuously pulls the estimate back, as a lateral error of about 10\% of the distance
+  travelled between corrections.
+\item \textbf{Wheel base.} The effective $b$ is 2.3\% larger than nominal, and the 95\% interval
+  excludes \SI{0.88}{m}. Part of it may be scrubbing of the wheels during spins. A fit on the
+  spin and on the circle separately would show whether $b$ depends on the manoeuvre. This needs a
+  second straight run, because $b$ alone is only fixed through step 2.
+\item \textbf{Radii.} The mean radius is 0.7\% above nominal, and the interval includes
+  \SI{0.088}{m}. The difference between the wheels (0.5\%) is barely significant. The intervals
+  of $r$ and $b$ ($\pm 2\%$) are dominated by step 2, a single straight run of \SI{5}{m}. Several
+  longer straight runs, with a smooth start, would narrow them.
+\item \textbf{Slip at the start.} At the start of the straight run the encoders advance by about
+  \SI{13}{cm} more than the HTC within \SI{2}{s}, then the two move in parallel. This is wheel
+  slip under the acceleration of the heavy walker. The intercept of step 2 absorbs it.
+\item \textbf{HTC noise.} The HTC noise is large and heavy-tailed: yaw residuals of \ang{2.3} to
+  \ang{3.6} (spikes up to \ang{15}), and an along-track wobble of up to \SI{10}{cm} in the
+  straight run. A plausible cause is the sway of the tracker mast. The tilt of the tracker $z$
+  axis is \ang{5} to \ang{15}, and with $d_z = 0$ the pitch and roll of a tracker above the axle
+  appear as horizontal motion. Adding $d_z$ to step 3 gives $d_z \approx \SI{0.16}{m}$ and reduces
+  the midpoint scatter in the spin from 3.44 to \SI{2.96}{cm}, a modest gain; it is not included.
+\item \textbf{Gyro bias and scale.} The values of step 5 hold only for the \code{giro\_*} session;
+  in the other bags the bias is small and changes sign, and the scale is about 1
+  (Section~\ref{sec:gyro-all}). The scale is also weakly determined even in that session: pairs of
+  bags give 1.00 to 1.03, because 0.001\,rad/s of bias moves $k$ by 0.3--0.7\%.
+\item \textbf{Fixed encoder resolution.} $N = 4096$ is assumed. Only $r/N$ is measured.
+\end{itemize}
+
+\subsection{Applying the results}
+\label{sec:apply}
+The results are applied as follows (December 2026):
+\begin{itemize}
+\item \code{mads.ini}, section \code{[async\_fusion]}: \code{wheel\_radius = 0.0886} (the mean of
+  $r_R$ and $r_L$, since the plugin has one radius), \code{wheel\_base = 0.8999},
+  \code{imu = \{ bias = 0, scale = 1 \}} (nominal, Section~\ref{sec:gyro-all}),
+  \code{htc.lever\_arm = [0.5285, 0.3960]}, \code{htc.yaw\_offset = 0.1166} (combined $\alpha$).
+\item \code{async\_fusion} has three new keys. \code{imu.scale} ($k$): the gyro increment is
+  $(\int\omega_m\,\mathrm dt - \beta\,\Delta t)/k$. \code{htc.lever\_arm} ($\dd$) and
+  \code{htc.yaw\_offset} ($\alpha$): the HTC sample is read from \code{Htracker\_raw} and moved to
+  the wheel midpoint with \eqref{eq:lever}. The defaults, $[0.670, 0.31742]$ and 0, reproduce
+  \code{Htracker}: on the \code{test\_3.bag} replay they match the previous output to
+  \SI{1e-7}{m}. The self-checking tests cover the new keys.
+\item \code{mads.ini}, section \code{[fuse\_filter]} (the colleague's filter, for comparison):
+  \code{wheel\_radius} and \code{wheel\_base} updated, \code{gyro\_bias = 0}. It has no lever-arm key,
+  so it still uses \code{Htracker}.
+\item \code{scripts/rerun\_sink.py}: the Vive track is the midpoint computed from
+  \code{Htracker\_raw} with \code{htc\_lever\_arm} and \code{htc\_yaw\_offset}.
+\item Separate radii $r_R \neq r_L$ would need a second radius key. The difference is 0.5\%
+  and barely significant, so it is not applied.
+\end{itemize}
+Replay of the circle and straight bags through \code{async\_fusion}, with an HTC outage simulated
+from \SI{30}{s} to \SI{45}{s} (\code{--drop-htc 30:45}). The reference is the HTC midpoint with
+the calibrated mounting. The RMS position error during the outage goes from \SI{12.7}{cm} to
+\SI{7.6}{cm} (circle) and from \SI{17.1}{cm} to \SI{11.3}{cm} (straight). Part of this gain comes
+from the change of the reference point itself (the corrected lever arm).
+The other filter parameters ($f_c$, $\xi$, gates) were tuned on \code{test\_3.bag} with the old
+values, and should be re-checked.
+
+%=====================================================================================
+\section{Reproducibility}
+\label{sec:repro}
+
+\subsection{Files}
+\begin{tabular}{lp{95mm}}
+\code{scripts/calibrate\_odometry.py} & the whole procedure (steps 1--5, bootstrap, validation, figures) \\
+\code{scripts/check\_alpha\_circle.py} & step 4b, $\alpha$ from the circle and the combined value \\
+\code{scripts/mads\_bag.py} & reader of MADS bags with pure-Python Snappy \\
+\code{bags/giro\_15\_15.bag} etc. & the three recordings (Table~\ref{tab:bags}) \\
+\code{Robot Parameters Calibration/} & this report, \code{figures/}, \code{calibration\_output.txt},
+  \code{alpha\_circle\_output.txt} \\
+\end{tabular}
+
+\medskip
+SHA-256 of the input bags:\\
+{\scriptsize
+\code{giro\_15\_15.bag}\hspace{1.2em}\code{4dcc95ca753d8394c9c5ab2a0e7de0b87bc36a41be9e6a997498091466b74fea}\\
+\code{giro\_-15\_15.bag}\hspace{0.6em}\code{ca125e93e3ee5143414be0ceffcfa48ffa2aac7a404a5ffb4928ce6351aaf611}\\
+\code{giro\_0\_15.bag}\hspace{1.7em}\code{e3928250d620aa0af7b7110459f2e8789cb5665e5e40d280b5d103922fe7e483}}
+
+\subsection{Environment}
+Python 3.14.7, NumPy 2.5.3, Matplotlib 3.11.2 (no other dependency; MADS is not needed to read
+the bags). Report: pdfTeX, TeX Live 2026.
+
+\subsection{Commands}
+From the project root, in PowerShell:
+\begin{verbatim}
+python scripts/calibrate_odometry.py --straight bags/giro_15_15.bag `
+    --spin bags/giro_-15_15.bag --circle bags/giro_0_15.bag -B 1000 `
+    -o "Robot Parameters Calibration/figures/odometry_calibration.png" `
+    > "Robot Parameters Calibration/calibration_output.txt"
+python scripts/check_alpha_circle.py --spin bags/giro_-15_15.bag `
+    --circle bags/giro_0_15.bag > "Robot Parameters Calibration/alpha_circle_output.txt"
+cd "Robot Parameters Calibration"
+pdflatex calibration_report.tex
+pdflatex calibration_report.tex
+\end{verbatim}
+The run takes about \SI{10}{s}. The bootstrap uses a fixed seed (0), so the output is identical
+from run to run (\code{calibration\_output.txt}). Options: \code{-B} number of bootstrap
+resamples, \code{--min-lh} minimum number of lighthouses (default 4), \code{-o} output figure
+(the data figure is saved next to it with suffix \code{\_data}).
+
+\subsection{Recording new data}
+To repeat the calibration in another session:
+\begin{itemize}
+\item record \code{driver}, \code{calibrated\_imu} and \code{htc} with \code{mads record};
+\item make three runs at constant set points: a straight run of several metres, a spin on the
+  spot of at least 3 turns, and a circle of at least 2 turns;
+\item start each run with a few seconds at standstill (gyro bias), and keep the speed moderate
+  (no slip);
+\item keep the robot inside the area covered by 4 lighthouses.
+\end{itemize}
+More straight runs, and spins in both directions, narrow the intervals of $r$ and $b$ and allow
+the checks of Section~\ref{sec:limits}.
+
+\end{document}
